@@ -16,7 +16,7 @@ jobs:
       shell: ${{ steps.check.outputs.shell }}
       docker: ${{ steps.check.outputs.docker }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: check
         run: |
           has() { [ -n "$(git ls-files -- "$@")" ] && echo true || echo false; }
@@ -33,7 +33,7 @@ jobs:
     env:
       GOPRIVATE: github.com/radix54/*
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -58,7 +58,7 @@ jobs:
     if: needs.detect.outputs.shell == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: ShellCheck
         run: shellcheck $(git ls-files '*.sh' '.githooks/*')
 
@@ -67,6 +67,6 @@ jobs:
     if: needs.detect.outputs.docker == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build image
         run: docker build -t ${{ github.event.repository.name }}:ci .
