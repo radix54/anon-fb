@@ -11,10 +11,9 @@ crypto protocol spec for the design; decision numbers (D1-D20) refer to it.
     ## Run locally
 
     ```sh
-    # Clone every anon-fb repository side by side with this one, then:
+    git submodule update --init   # fetch every service repository
     ./scripts/gen-secrets.sh      # random keys and passwords into secrets/
-    ./scripts/build.sh            # build every image from the sibling folders
-    docker compose up -d
+    docker compose up -d --build  # build every image from its submodule and start
     ```
 
     Then open `https://participant.localhost` and `https://evaluator.localhost`.

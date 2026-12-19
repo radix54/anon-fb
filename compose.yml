@@ -25,17 +25,17 @@ services:
     restart: unless-stopped
 
   participant:
-    image: radix54/anon-fb-participant:dev
+    build: ./anon-fb-participant
     networks: [app]
     restart: unless-stopped
 
   evaluator:
-    image: radix54/anon-fb-evaluator:dev
+    build: ./anon-fb-evaluator
     networks: [app]
     restart: unless-stopped
 
   keycloak:
-    image: radix54/anon-fb-keycloak:dev
+    build: ./anon-fb-keycloak
     environment:
       KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
       KC_DB_USERNAME: keycloak
@@ -75,7 +75,7 @@ services:
     restart: "no"
 
   enrollment:
-    image: radix54/anon-fb-enrollment:dev
+    build: ./anon-fb-enrollment
     environment:
       <<: [*db-env, *oidc-env]
       DB_USER: enroll_svc
@@ -91,7 +91,7 @@ services:
     restart: unless-stopped
 
   round:
-    image: radix54/anon-fb-round:dev
+    build: ./anon-fb-round
     environment:
       <<: [*db-env, *oidc-env]
       DB_USER: round_svc
@@ -108,7 +108,7 @@ services:
     restart: unless-stopped
 
   submission:
-    image: radix54/anon-fb-submission:dev
+    build: ./anon-fb-submission
     environment:
       <<: *db-env
       DB_USER: submit_svc
@@ -124,7 +124,7 @@ services:
     restart: unless-stopped
 
   tally:
-    image: radix54/anon-fb-tally:dev
+    build: ./anon-fb-tally
     environment:
       <<: *db-env
       DB_USER: tally_svc
