@@ -25,7 +25,7 @@ crypto protocol spec for the design; decision numbers (D1-D20) refer to it.
 
     | Path | Contents |
     | --- | --- |
-    | `compose.yaml` | 10 containers on 3 networks; only Caddy publishes a port |
+    | `compose.yml` | 10 containers on 3 networks; only Caddy publishes a port |
     | `Caddyfile` | TLS 1.3 with the X25519MLKEM768 key exchange only (D20), routes, security headers |
     | `postgres/init.sh` | Run once by `migrate-init`: roles, schemas, Keycloak database |
     | `scripts/gen-secrets.sh` | Writes k_S, k_M and every password into `secrets/` |
