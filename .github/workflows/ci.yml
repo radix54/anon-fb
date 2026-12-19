@@ -42,7 +42,7 @@ jobs:
       - name: Test
         run: go test -race -count=1 ./...
       - name: Lint
-        uses: golangci/golangci-lint-action@v8
+        uses: golangci/golangci-lint-action@v9
         with:
           version: latest
       - name: Vulnerabilities
