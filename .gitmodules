@@ -1,0 +1,21 @@
+[submodule "anon-fb-participant"]
+	path = anon-fb-participant
+	url = git@github.com:radix54/anon-fb-participant.git
+[submodule "anon-fb-evaluator"]
+	path = anon-fb-evaluator
+	url = git@github.com:radix54/anon-fb-evaluator.git
+[submodule "anon-fb-keycloak"]
+	path = anon-fb-keycloak
+	url = git@github.com:radix54/anon-fb-keycloak.git
+[submodule "anon-fb-enrollment"]
+	path = anon-fb-enrollment
+	url = git@github.com:radix54/anon-fb-enrollment.git
+[submodule "anon-fb-round"]
+	path = anon-fb-round
+	url = git@github.com:radix54/anon-fb-round.git
+[submodule "anon-fb-submission"]
+	path = anon-fb-submission
+	url = git@github.com:radix54/anon-fb-submission.git
+[submodule "anon-fb-tally"]
+	path = anon-fb-tally
+	url = git@github.com:radix54/anon-fb-tally.git
