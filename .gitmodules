@@ -19,3 +19,18 @@
 [submodule "anon-fb-tally"]
 	path = anon-fb-tally
 	url = git@github.com:radix54/anon-fb-tally.git
+[submodule "authkit"]
+	path = authkit
+	url = git@github.com:radix54/authkit.git
+[submodule "anon-fb-protocol"]
+	path = anon-fb-protocol
+	url = git@github.com:radix54/anon-fb-protocol.git
+[submodule "crypto-lrs"]
+	path = crypto-lrs
+	url = git@github.com:radix54/crypto-lrs.git
+[submodule "crypto-envelope"]
+	path = crypto-envelope
+	url = git@github.com:radix54/crypto-envelope.git
+[submodule "anon-fb-template"]
+	path = anon-fb-template
+	url = git@github.com:radix54/anon-fb-template.git

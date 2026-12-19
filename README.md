@@ -8,30 +8,29 @@ Part of the anonymous feedback system (anon-fb). See the architecture and
 crypto protocol spec for the design; decision numbers (D1-D20) refer to it.
 
 
-    ## Run locally
+## Run locally
 
-    ```sh
-    git submodule update --init   # fetch every service repository
-    ./scripts/gen-secrets.sh      # random keys and passwords into secrets/
-    docker compose up -d --build  # build every image from its submodule and start
-    ```
+```sh
+git submodule update --init   # fetch every service repository
+./scripts/gen-secrets.sh      # random keys and passwords into secrets/
+docker compose up -d --build  # build every image from its submodule and start
+```
 
-    Then open `https://participant.localhost` and `https://evaluator.localhost`.
-    Caddy issues local certificates from its internal CA; trust it once with
-    `docker compose exec caddy caddy trust` or accept the browser warning.
+Then open `https://participant.localhost` and `https://evaluator.localhost`.
+Caddy issues local certificates from its internal CA; trust it once with
+`docker compose exec caddy caddy trust` or accept the browser warning.
 
-    ## Contents
+## Contents
 
-    | Path | Contents |
-    | --- | --- |
-    | `compose.yml` | 10 containers on 3 networks; only Caddy publishes a port |
-    | `Caddyfile` | TLS 1.3 with the X25519MLKEM768 key exchange only (D20), routes, security headers |
-    | `postgres/init.sh` | Run once by `migrate-init`: roles, schemas, Keycloak database |
-    | `scripts/gen-secrets.sh` | Writes k_S, k_M and every password into `secrets/` |
-    | `scripts/build.sh` | Builds every image as `radix54/<repo>:dev` |
+| Path | Contents |
+| --- | --- |
+| `compose.yml` | 10 containers on 3 networks; only Caddy publishes a port |
+| `Caddyfile` | TLS 1.3 with the X25519MLKEM768 key exchange only (D20), routes, security headers |
+| `postgres/init.sh` | Run once by `migrate-init`: roles, schemas, Keycloak database |
+| `scripts/gen-secrets.sh` | Writes k_S, k_M and every password into `secrets/` |
 
-    Secrets are mounted only where used: `k_s` into enrollment, `k_m` into
-    submission and tally, each database password into its own service.
+Secrets are mounted only where used: `k_s` into enrollment, `k_m` into
+submission and tally, each database password into its own service.
 
 
 ## Development

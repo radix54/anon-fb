@@ -14,3 +14,5 @@ for p in pg_admin enroll_db round_db submit_db tally_db public_db kc_db kc_admin
   password "$p"
 done
 echo "secrets ready in $(pwd)/secrets"
+
+chmod 0444 secrets/*
