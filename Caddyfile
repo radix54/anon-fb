@@ -1,0 +1,63 @@
+# Edge proxy. TLS 1.3 only, and only the hybrid post-quantum key exchange
+# X25519MLKEM768 (D20). No `log` directive: Caddy writes no access log, so no
+# request to /api/submit is ever recorded with an IP or a time.
+
+(pq_tls) {
+	tls internal {
+		protocols tls1.3
+		curves x25519mlkem768
+	}
+}
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://auth.localhost; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://auth.localhost"
+		Cross-Origin-Opener-Policy same-origin
+		Cross-Origin-Embedder-Policy require-corp
+		Cross-Origin-Resource-Policy same-origin
+		Referrer-Policy no-referrer
+		X-Content-Type-Options nosniff
+		-Server
+	}
+}
+
+participant.localhost {
+	import pq_tls
+	import security_headers
+	handle /api/enroll/* {
+		reverse_proxy enrollment:8080
+	}
+	handle /api/rounds/* {
+		reverse_proxy round:8080
+	}
+	handle /api/submit/* {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy submission:8080 {
+			# Do not forward the client address to the submission service.
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+		}
+	}
+	handle {
+		reverse_proxy participant:8080
+	}
+}
+
+evaluator.localhost {
+	import pq_tls
+	import security_headers
+	handle /api/rounds/* {
+		reverse_proxy round:8080
+	}
+	handle {
+		reverse_proxy evaluator:8080
+	}
+}
+
+auth.localhost {
+	import pq_tls
+	reverse_proxy keycloak:8080
+}

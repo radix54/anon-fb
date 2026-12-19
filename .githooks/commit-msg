@@ -1,20 +1,32 @@
 #!/bin/sh
+# Checks the subject line of every commit message: "<type>: <description>".
+#
+# Plain POSIX sh with POSIX tools only (tr, grep -E, head), so it behaves the same
+# on Linux (dash), macOS (bash/zsh as sh) and Git for Windows (Git Bash).
+# Enable it once per clone:  make hooks   or   git config core.hooksPath .githooks
 
-# Get the commit message from the file Git passes as the first argument
-COMMIT_MSG_FILE=$1
-COMMIT_MSG=$(cat "$COMMIT_MSG_FILE")
+msg_file=$1
 
-# Define the regex pattern
-# Note: Bash regex for length {1,50} is handled via a standard comparison or extended regex
-REGEX="^(feat|fix|docs|style|refactor|perf|test|chore): .{1,50}$"
+# The subject is the first line that is neither blank nor a comment.
+# tr drops the carriage returns that Windows editors may leave behind.
+subject=$(tr -d '\r' < "$msg_file" | grep -v '^#' | grep -v '^[[:space:]]*$' | head -n 1)
 
-if [[ ! $COMMIT_MSG =~ $REGEX ]]; then
-    echo "Commit message does not match the required format."
-    echo "Expected format: <type>: <description>"
-    echo "Where <type> is one of: feat, fix, docs, style, refactor, perf, test, chore"
-    echo "And <description> is a brief summary of the changes (max 50 characters)."
-    exit 1
+# Messages that Git writes itself are always accepted.
+case $subject in
+  "Merge "* | "Revert \""* | "fixup! "* | "squash! "* | "amend! "*)
+    exit 0
+    ;;
+esac
+
+if printf '%s\n' "$subject" | grep -Eq '^(feat|fix|docs|style|refactor|perf|test|chore): .{1,50}$'; then
+  exit 0
 fi
 
-echo "Commit message is valid."
-exit 0
+cat >&2 <<EOF
+Commit message does not match the required format.
+Expected format: <type>: <description>
+Where <type> is one of: feat, fix, docs, style, refactor, perf, test, chore
+And <description> is a brief summary of the changes (max 50 characters).
+Got: $subject
+EOF
+exit 1

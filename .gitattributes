@@ -1,0 +1,5 @@
+# Shell scripts and hooks must keep LF endings, even on Windows checkouts:
+# a CRLF after "#!/bin/sh" breaks the interpreter line.
+.githooks/* text eol=lf
+*.sh        text eol=lf
+Makefile    text eol=lf

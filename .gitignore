@@ -1,35 +1,25 @@
-# If you prefer the allow list template instead of the deny list, see community template:
-# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
-#
-# Binaries for programs and plugins
+# Binaries and build output
+/bin/
+/dist/
 *.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-
-# Test binary, built with `go test -c`
+*.wasm
 *.test
-
-# Code coverage profiles and other test artifacts
 *.out
 coverage.*
-!coverage.go
-*.coverprofile
-profile.cov
 
-# Dependency directories (remove the comment below to include it)
-# vendor/
-
-# Go workspace file
+# Go workspace files belong to the parent folder, not to a repo
 go.work
 go.work.sum
 
-# env file
+# Secrets never go into git
+secrets/*
+!secrets/.gitkeep
+*.key
+*.pem
 .env
 
-# Editor/IDE
-# .idea/
-# .vscode/
-
-bin/
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

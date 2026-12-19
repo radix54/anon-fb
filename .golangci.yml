@@ -1,0 +1,18 @@
+version: "2"
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - nilerr
+    - revive
+    - unconvert
+  settings:
+    gosec:
+      excludes:
+        - G104 # covered by errcheck
+formatters:
+  enable:
+    - gofmt
+    - goimports

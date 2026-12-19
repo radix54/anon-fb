@@ -1,0 +1,174 @@
+name: anon-fb
+
+x-db-env: &db-env
+  DB_HOST: postgres
+  DB_NAME: apocm
+  DB_PASSWORD_FILE: /run/secrets/db_password
+
+x-oidc-env: &oidc-env
+  OIDC_ISSUER: https://auth.localhost/realms/apocm
+  OIDC_AUDIENCE: apocm-api
+  OIDC_JWKS_URL: http://keycloak:8080/realms/apocm/protocol/openid-connect/certs
+
+services:
+  caddy:
+    image: caddy:2
+    ports:
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    networks:
+      edge:
+      app:
+        aliases: [auth.localhost]
+    restart: unless-stopped
+
+  participant:
+    image: radix54/anon-fb-participant:dev
+    networks: [app]
+    restart: unless-stopped
+
+  evaluator:
+    image: radix54/anon-fb-evaluator:dev
+    networks: [app]
+    restart: unless-stopped
+
+  keycloak:
+    image: radix54/anon-fb-keycloak:dev
+    environment:
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_HOSTNAME: https://auth.localhost
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+    secrets: [kc_db, kc_admin]
+    depends_on:
+      migrate-init:
+        condition: service_completed_successfully
+    networks: [app, db]
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin
+    secrets: [pg_admin]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 20
+    networks: [db]
+    restart: unless-stopped
+
+  migrate-init:
+    image: postgres:17
+    entrypoint: ["/bin/sh", "/init/init.sh"]
+    volumes:
+      - ./postgres:/init:ro
+    secrets: [pg_admin, enroll_db, round_db, submit_db, tally_db, public_db, kc_db]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [db]
+    restart: "no"
+
+  enrollment:
+    image: radix54/anon-fb-enrollment:dev
+    environment:
+      <<: [*db-env, *oidc-env]
+      DB_USER: enroll_svc
+      K_S_FILE: /run/secrets/k_s
+    secrets:
+      - k_s
+      - source: enroll_db
+        target: db_password
+    depends_on:
+      migrate-init:
+        condition: service_completed_successfully
+    networks: [app, db]
+    restart: unless-stopped
+
+  round:
+    image: radix54/anon-fb-round:dev
+    environment:
+      <<: [*db-env, *oidc-env]
+      DB_USER: round_svc
+      R_MIN: "10"
+      T_MIN: "3"
+      MIN_ROUND_SPAN: 24h
+    secrets:
+      - source: round_db
+        target: db_password
+    depends_on:
+      migrate-init:
+        condition: service_completed_successfully
+    networks: [app, db]
+    restart: unless-stopped
+
+  submission:
+    image: radix54/anon-fb-submission:dev
+    environment:
+      <<: *db-env
+      DB_USER: submit_svc
+      K_M_FILE: /run/secrets/k_m
+    secrets:
+      - k_m
+      - source: submit_db
+        target: db_password
+    depends_on:
+      migrate-init:
+        condition: service_completed_successfully
+    networks: [app, db]
+    restart: unless-stopped
+
+  tally:
+    image: radix54/anon-fb-tally:dev
+    environment:
+      <<: *db-env
+      DB_USER: tally_svc
+      K_M_FILE: /run/secrets/k_m
+      RETENTION_DAYS: "90"
+    secrets:
+      - k_m
+      - source: tally_db
+        target: db_password
+    depends_on:
+      migrate-init:
+        condition: service_completed_successfully
+    networks: [db]
+    restart: unless-stopped
+
+networks:
+  edge: {}
+  app:
+    internal: true
+  db:
+    internal: true
+
+volumes:
+  caddy_data: {}
+  pgdata: {}
+
+secrets:
+  k_s:
+    file: ./secrets/k_s
+  k_m:
+    file: ./secrets/k_m
+  pg_admin:
+    file: ./secrets/pg_admin
+  enroll_db:
+    file: ./secrets/enroll_db
+  round_db:
+    file: ./secrets/round_db
+  submit_db:
+    file: ./secrets/submit_db
+  tally_db:
+    file: ./secrets/tally_db
+  public_db:
+    file: ./secrets/public_db
+  kc_db:
+    file: ./secrets/kc_db
+  kc_admin:
+    file: ./secrets/kc_admin

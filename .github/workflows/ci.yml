@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+      shell: ${{ steps.check.outputs.shell }}
+      docker: ${{ steps.check.outputs.docker }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          has() { [ -n "$(git ls-files -- "$@")" ] && echo true || echo false; }
+          {
+            echo "go=$(has go.mod)"
+            echo "shell=$(has '*.sh' '.githooks/*')"
+            echo "docker=$(has Dockerfile)"
+          } >> "$GITHUB_OUTPUT"
+
+  go:
+    needs: detect
+    if: needs.detect.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GOPRIVATE: github.com/radix54/*
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -count=1 ./...
+      - name: Lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: latest
+      - name: Vulnerabilities
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+      - name: WebAssembly build
+        if: hashFiles('cmd/wasm/main.go') != ''
+        run: GOOS=js GOARCH=wasm go build ./cmd/wasm
+
+  shell:
+    needs: detect
+    if: needs.detect.outputs.shell == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck $(git ls-files '*.sh' '.githooks/*')
+
+  docker:
+    needs: detect
+    if: needs.detect.outputs.docker == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t ${{ github.event.repository.name }}:ci .
