@@ -11,7 +11,7 @@ crypto protocol spec for the design; decision numbers (D1-D20) refer to it.
 ## Run locally
 
 ```sh
-git submodule update --init   # fetch every service repository
+git submodule update --init   # fetch every repository (services, libraries, template)
 ./scripts/gen-secrets.sh      # random keys and passwords into secrets/
 docker compose up -d --build  # build every image from its submodule and start
 ```
@@ -27,7 +27,7 @@ Caddy issues local certificates from its internal CA; trust it once with
 | `compose.yml` | 10 containers on 3 networks; only Caddy publishes a port |
 | `Caddyfile` | TLS 1.3 with the X25519MLKEM768 key exchange only (D20), routes, security headers |
 | `postgres/init.sh` | Run once by `migrate-init`: roles, schemas, Keycloak database |
-| `scripts/gen-secrets.sh` | Writes k_S, k_M and every password into `secrets/` |
+| `scripts/gen-secrets.sh` | Writes k_S, k_M and every password into `secrets/`: folder 0700 (owner and root only), files 0444 so the non-root containers can read their mounts |
 
 Secrets are mounted only where used: `k_s` into enrollment, `k_m` into
 submission and tally, each database password into its own service.
@@ -36,14 +36,12 @@ submission and tally, each database password into its own service.
 ## Development
 
 ```sh
-make hooks      # once per clone: enable the commit-msg hook
+make init       # once per clone: install Go tools, enable the commit-msg hook
 make vet test   # vet and run the tests
 make lint       # golangci-lint
+make shellcheck # ShellCheck (native if installed, else Docker)
 make fuzz       # run every fuzz target for FUZZTIME (default 30s)
 ```
-
-For local work across repositories, clone them side by side and use the
-`go.work` file in the parent folder.
 
 ## Authors
 ### Group: Deep Thought
