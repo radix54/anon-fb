@@ -34,6 +34,10 @@ jobs:
       GOPRIVATE: github.com/radix54/*
     steps:
       - uses: actions/checkout@v7
+      - name: Private module access
+        env:
+          GO_MODULES_TOKEN: ${{ secrets.GO_MODULES_TOKEN }}
+        run: git config --global url."https://x-access-token:${GO_MODULES_TOKEN}@github.com/radix54/".insteadOf "https://github.com/radix54/"
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -69,4 +73,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Build image
-        run: docker build -t ${{ github.event.repository.name }}:ci .
+        env:
+          GO_MODULES_TOKEN: ${{ secrets.GO_MODULES_TOKEN }}
+        run: docker build --secret id=go_modules_token,env=GO_MODULES_TOKEN -t ${{ github.event.repository.name }}:ci .
