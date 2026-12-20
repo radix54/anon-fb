@@ -26,16 +26,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// The settings every service gets. R_MIN and MIN_ROUND_SPAN are small so a
-// round of five members can run in seconds; t keeps its default.
+// The settings every service gets: the spec's defaults (D16), which are also
+// the floors the services accept. Rounds still end in seconds: the tests
+// move a round's closes_at in the database instead of waiting a day.
 const (
-	issuerName   = "https://issuer.invalid/realms/apocm"
-	audience     = "apocm-api"
-	threshold    = 3
-	rMin         = 3
-	minSpan      = 3 * time.Second
-	postgresPort = "5432"
-	image        = "postgres:17"
+	issuerName     = "https://issuer.invalid/realms/apocm"
+	audience       = "apocm-api"
+	threshold      = 3
+	rMin           = 10
+	rMax           = 1000
+	submitMaxBytes = 64000
+	minSpan        = 24 * time.Hour
+	postgresPort   = "5432"
+	image          = "postgres:17"
 )
 
 // sys is the running system, shared by every test.
@@ -313,7 +316,7 @@ type service struct {
 }
 
 // addService builds the service and prepares its environment, as compose.yml
-// gives it, but with the test's secrets, issuer and short rules.
+// gives it, but with the test's secrets and issuer.
 func (s *system) addService(name string) error {
 	bin := filepath.Join(s.dir, "anon-fb-"+name)
 	build := exec.Command("go", "build", "-o", bin, "./cmd/anon-fb-"+name) //nolint:gosec // one of the four services, by name
@@ -342,9 +345,11 @@ func (s *system) addService(name string) error {
 	case "enrollment":
 		env = append(env, "K_S_FILE="+s.secrets["k_s"])
 	case "round":
-		env = append(env, fmt.Sprintf("R_MIN=%d", rMin), fmt.Sprintf("T=%d", threshold), "MIN_ROUND_SPAN="+minSpan.String())
+		env = append(env, fmt.Sprintf("R_MIN=%d", rMin), fmt.Sprintf("R_MAX=%d", rMax),
+			fmt.Sprintf("SUBMIT_MAX_BYTES=%d", submitMaxBytes), fmt.Sprintf("T=%d", threshold),
+			"MIN_ROUND_SPAN="+minSpan.String())
 	case "submission":
-		env = append(env, "K_M_FILE="+s.secrets["k_m"])
+		env = append(env, "K_M_FILE="+s.secrets["k_m"], fmt.Sprintf("SUBMIT_MAX_BYTES=%d", submitMaxBytes))
 	case "tally":
 		env = append(env, "K_M_FILE="+s.secrets["k_m"], "RETENTION_DAYS=90", fmt.Sprintf("T=%d", threshold))
 	}

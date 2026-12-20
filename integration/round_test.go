@@ -21,9 +21,9 @@ import (
 	"github.com/radix54/crypto-lrs/lsag"
 )
 
-// roundSpan is how long each test round lasts: above MIN_ROUND_SPAN, and
-// long enough to restart tally-worker and submit a few items.
-const roundSpan = 8 * time.Second
+// roundSpan is how long each test round is created to last: just above
+// MIN_ROUND_SPAN. closeRound then ends it early in the database.
+const roundSpan = minSpan + time.Minute
 
 // The routes of api/openapi.yaml that take no round ID.
 const (
@@ -52,7 +52,7 @@ type evaluator struct {
 // discarded. Then it moves both past retention and checks that the purges
 // erase them. Each step needs the ones before it, so a failure stops the run.
 func TestRoundLifecycle(t *testing.T) {
-	members := make([]*member, 6)
+	members := make([]*member, rMin+2)
 	for i := range members {
 		sub := fmt.Sprintf("participant-%d", i)
 		members[i] = &member{sub: sub, token: sys.issuer.token(sub, "participant")}
@@ -65,7 +65,7 @@ func TestRoundLifecycle(t *testing.T) {
 		name string
 		run  func(t *testing.T)
 	}{
-		{"enroll", func(t *testing.T) { testEnroll(t, members[:5], eve) }},
+		{"enroll", func(t *testing.T) { testEnroll(t, members[:rMin+1], eve) }},
 		{"publish", func(t *testing.T) { published = testPublish(t, eve, mallory, members) }},
 		{"discard", func(t *testing.T) { discarded = testDiscard(t, eve, members) }},
 		{"retention", func(t *testing.T) { testRetention(t, eve, published, discarded) }},
@@ -98,8 +98,8 @@ func testEnroll(t *testing.T, members []*member, eve *evaluator) {
 // every item. It returns the round.
 func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member) protocol.RoundInfo {
 	info := eve.createRound(t)
-	if len(info.Ring) != 5 {
-		t.Fatalf("the ring has %d members, want the 5 enrolled", len(info.Ring))
+	if len(info.Ring) != rMin+1 {
+		t.Fatalf("the ring has %d members, want the %d enrolled", len(info.Ring), rMin+1)
 	}
 	rid := roundID(t, info)
 
@@ -123,7 +123,7 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 	wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
 
 	openRound(t, info, members[0].token)
-	status, raw = call(t, http.MethodPost, sys.url("enrollment", enrollPath), members[5].token, nil, nil)
+	status, raw = call(t, http.MethodPost, sys.url("enrollment", enrollPath), members[rMin+1].token, nil, nil)
 	wantError(t, status, raw, http.StatusConflict, protocol.CodeRoundIsOpen)
 
 	sent := map[string]string{} // message by receipt
@@ -189,16 +189,17 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 // t = 3 signers, so tally-worker discards it and publishes nothing. It
 // returns the round.
 func testDiscard(t *testing.T, eve *evaluator, members []*member) protocol.RoundInfo {
-	// No round is open now, so the sixth member can enroll.
-	members[5].enroll(t)
+	// No round is open now, so the last member can enroll.
+	last := members[rMin+1]
+	last.enroll(t)
 	info := eve.createRound(t)
-	if len(info.Ring) != 6 {
-		t.Fatalf("the ring has %d members, want the 6 enrolled", len(info.Ring))
+	if len(info.Ring) != rMin+2 {
+		t.Fatalf("the ring has %d members, want the %d enrolled", len(info.Ring), rMin+2)
 	}
-	openRound(t, info, members[5].token)
+	openRound(t, info, last.token)
 	submit(t, info, members[3].item(t, info, "First thought."))
 	submit(t, info, members[3].item(t, info, "Second thought."))
-	submit(t, info, members[5].item(t, info, "Short and sweet."))
+	submit(t, info, last.item(t, info, "Short and sweet."))
 
 	result := closeRound(t, info, eve, "discarded")
 	if len(result.Items) != 0 {
@@ -397,11 +398,16 @@ func openRound(t *testing.T, info protocol.RoundInfo, token string) {
 	})
 }
 
-// closeRound waits for closes_at and restarts tally-worker, which closes the
-// round at once. It returns the result once the round reaches state.
+// closeRound ends the round now instead of a day from now: as the postgres
+// superuser it moves closes_at to the database clock, which only the test
+// may do. Then it restarts tally-worker, which closes the round at once, and
+// returns the result once the round reaches state.
 func closeRound(t *testing.T, info protocol.RoundInfo, e *evaluator, state string) protocol.RoundResult {
 	t.Helper()
-	time.Sleep(time.Until(info.ClosesAt) + 100*time.Millisecond)
+	if _, err := sys.admin.Exec(context.Background(),
+		"UPDATE rounds.rounds SET closes_at = now() WHERE rid = $1", roundID(t, info)); err != nil {
+		t.Fatal(err)
+	}
 	sys.services["tally"].restart(t)
 	var result protocol.RoundResult
 	eventually(t, "the round closes", func() error {
