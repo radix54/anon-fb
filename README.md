@@ -26,7 +26,7 @@ Caddy issues local certificates from its internal CA; trust it once with
 | --- | --- |
 | `compose.yml` | 11 containers on 3 networks; only Caddy publishes a port |
 | `Caddyfile` | TLS 1.3 with the X25519MLKEM768 key exchange only (D20), routes, security headers |
-| `postgres/init.sh` | Run once by `migrate-init`: roles, schemas, Keycloak database |
+| `postgres/init.sh` | Run once by `migrate-init`: roles, schemas (enrollment, rounds, and submissions owned by tally_svc), Keycloak database |
 | `keycloak-init` (service) | Runs once after Keycloak starts: Ed25519 signing keys only in every realm, start fails otherwise (D21) |
 | `scripts/gen-secrets.sh` | Writes k_S, k_M and every password into `secrets/`: folder 0700 (owner and root only), files 0444 so the non-root containers can read their mounts |
 

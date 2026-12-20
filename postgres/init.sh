@@ -1,6 +1,8 @@
 #!/bin/sh
 # Run once by the migrate-init container: creates the service roles, their
-# schemas and the Keycloak database. Each service then migrates its own schema.
+# schemas and the Keycloak database. Each schema's owner then migrates it:
+# enrollment-service, round-service and tally-worker. submission-service owns
+# no schema, so it holds only the grants the tally-worker migration gives it.
 set -eu
 
 export PGHOST=postgres PGUSER=postgres
@@ -33,12 +35,15 @@ GRANT CONNECT ON DATABASE apocm TO enroll_svc, round_svc, submit_svc, tally_svc,
 
 CREATE SCHEMA IF NOT EXISTS enrollment AUTHORIZATION enroll_svc;
 CREATE SCHEMA IF NOT EXISTS rounds AUTHORIZATION round_svc;
-CREATE SCHEMA IF NOT EXISTS submissions AUTHORIZATION submit_svc;
+-- tally_svc owns submissions: an owner holds every right on its tables, and the
+-- credential-free submission service must hold only INSERT on staging and
+-- SELECT on round_keys.
+CREATE SCHEMA IF NOT EXISTS submissions AUTHORIZATION tally_svc;
 
 -- Cross-schema access; table grants come from each service's migrations.
 GRANT USAGE ON SCHEMA enrollment TO round_svc;                         -- public_keys view only
 GRANT USAGE ON SCHEMA rounds TO submit_svc, tally_svc, enroll_svc;     -- enroll_svc: open_round view only (D5)
-GRANT USAGE ON SCHEMA submissions TO tally_svc, round_svc, public_reader;
+GRANT USAGE ON SCHEMA submissions TO submit_svc, round_svc, public_reader;
 -- Deliberately absent: enroll_svc on submissions; submit_svc and tally_svc on enrollment.
 SQL
 
