@@ -48,6 +48,21 @@ services:
     networks: [app, db]
     restart: unless-stopped
 
+  keycloak-init:
+    build: ./anon-fb-keycloak
+    # Runs once: gives master and apocm Ed25519 keys only, deletes any other
+    # signing key provider, and fails if a realm still has one (D21).
+    entrypoint: ["/opt/keycloak/bin/keycloak-init.sh"]
+    environment:
+      KC_URL: http://keycloak:8080
+      KC_ADMIN_USER: admin
+    secrets: [kc_admin]
+    depends_on:
+      keycloak:
+        condition: service_started
+    networks: [app]
+    restart: "no"
+
   postgres:
     image: postgres:17
     environment:
