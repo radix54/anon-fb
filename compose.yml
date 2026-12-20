@@ -6,8 +6,15 @@ x-db-env: &db-env
   DB_PASSWORD_FILE: /run/secrets/db_password
 
 # The anonymity threshold t: one value for every round (D23). round and tally
-# must agree, so both read this anchor.
+# must agree, so both read this anchor. At least 3.
 x-threshold: &threshold "3"
+
+# The largest submit body in bytes, one value for Caddy's max_size, the
+# submission service's limit and round's R_MAX check. A submission over a ring
+# of n members is 19 + 4*ceil(3683/3) + 4*ceil(32(n+2)/3) bytes: 64000 fits
+# rings of up to 1382 members. To raise R_MAX (round, below), raise this to at
+# least the size at the new R_MAX first; round refuses to start otherwise.
+x-submit-max-bytes: &submit-max-bytes "64000"
 
 x-oidc-env: &oidc-env
   OIDC_ISSUER: https://auth.localhost/realms/apocm
@@ -19,6 +26,8 @@ services:
     image: caddy:2
     ports:
       - "443:443"
+    environment:
+      SUBMIT_MAX_BYTES: *submit-max-bytes
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -122,7 +131,12 @@ services:
     environment:
       <<: [*db-env, *oidc-env]
       DB_USER: round_svc
+      # Each may be made stricter than the spec (D16), never weaker: round
+      # refuses to start with R_MIN < 10 or < T, R_MAX < R_MIN or > 5000, or
+      # MIN_ROUND_SPAN < 24h.
       R_MIN: "10"
+      R_MAX: "1000"
+      SUBMIT_MAX_BYTES: *submit-max-bytes
       T: *threshold
       MIN_ROUND_SPAN: 24h
     secrets:
@@ -142,6 +156,7 @@ services:
       <<: *db-env
       DB_USER: submit_svc
       K_M_FILE: /run/secrets/k_m
+      SUBMIT_MAX_BYTES: *submit-max-bytes
     secrets:
       - k_m
       - source: submit_db
@@ -160,6 +175,7 @@ services:
       <<: *db-env
       DB_USER: tally_svc
       K_M_FILE: /run/secrets/k_m
+      # At most 90 (D16): short retention limits what a compromise can link.
       RETENTION_DAYS: "90"
       T: *threshold
     secrets:
