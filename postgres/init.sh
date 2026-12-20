@@ -37,7 +37,7 @@ CREATE SCHEMA IF NOT EXISTS submissions AUTHORIZATION submit_svc;
 
 -- Cross-schema access; table grants come from each service's migrations.
 GRANT USAGE ON SCHEMA enrollment TO round_svc;                         -- public_keys view only
-GRANT USAGE ON SCHEMA rounds TO submit_svc, tally_svc;
+GRANT USAGE ON SCHEMA rounds TO submit_svc, tally_svc, enroll_svc;     -- enroll_svc: open_round view only (D5)
 GRANT USAGE ON SCHEMA submissions TO tally_svc, round_svc, public_reader;
 -- Deliberately absent: enroll_svc on submissions; submit_svc and tally_svc on enrollment.
 SQL

@@ -5,7 +5,7 @@
 Docker Compose deployment of the whole system: edge Caddy, Keycloak, Postgres, four services and two web apps.
 
 Part of the anonymous feedback system (anon-fb). See the architecture and
-crypto protocol spec for the design; decision numbers (D1-D21) refer to it.
+crypto protocol spec for the design; decision numbers (D1-D27) refer to it.
 
 
 ## Run locally

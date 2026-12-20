@@ -5,6 +5,10 @@ x-db-env: &db-env
   DB_NAME: apocm
   DB_PASSWORD_FILE: /run/secrets/db_password
 
+# The anonymity threshold t: one value for every round (D23). round and tally
+# must agree, so both read this anchor.
+x-threshold: &threshold "3"
+
 x-oidc-env: &oidc-env
   OIDC_ISSUER: https://auth.localhost/realms/apocm
   OIDC_AUDIENCE: apocm-api
@@ -111,7 +115,7 @@ services:
       <<: [*db-env, *oidc-env]
       DB_USER: round_svc
       R_MIN: "10"
-      T_MIN: "3"
+      T: *threshold
       MIN_ROUND_SPAN: 24h
     secrets:
       - source: round_db
@@ -145,6 +149,7 @@ services:
       DB_USER: tally_svc
       K_M_FILE: /run/secrets/k_m
       RETENTION_DAYS: "90"
+      T: *threshold
     secrets:
       - k_m
       - source: tally_db
