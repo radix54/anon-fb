@@ -25,13 +25,40 @@ Caddy issues local certificates from its internal CA; trust it once with
 | Path | Contents |
 | --- | --- |
 | `compose.yml` | 11 containers on 3 networks; only Caddy publishes a port |
-| `Caddyfile` | TLS 1.3 with the X25519MLKEM768 key exchange only (D20), routes, security headers |
+| `Caddyfile` | TLS 1.3 with the X25519MLKEM768 key exchange only (D20), routes, security headers, the submit body limit, no access log and an error log without IPs, headers or times (SR9) |
 | `postgres/init.sh` | Run once by `migrate-init`: roles, schemas (enrollment, rounds, and submissions owned by tally_svc), Keycloak database |
 | `keycloak-init` (service) | Runs once after Keycloak starts: Ed25519 signing keys only in every realm, start fails otherwise (D21) |
 | `scripts/gen-secrets.sh` | Writes k_S, k_M and every password into `secrets/`: folder 0700 (owner and root only), files 0444 so the non-root containers can read their mounts |
 
 Secrets are mounted only where used: `k_s` into enrollment, `k_m` into
 submission and tally, each database password into its own service.
+
+## Settings
+
+`compose.yml` sets the round rules. Each may be made stricter than the
+spec's defaults (D16), never weaker: a service refuses to start below a
+floor, and its message names the setting to change.
+
+| Setting | Default | Bounds | Read by |
+| --- | --- | --- | --- |
+| `T` (anchor `x-threshold`) | 3 | at least 3 | round, tally |
+| `R_MIN` | 10 | at least 10 and at least `T` | round |
+| `R_MAX` | 1000 | from `R_MIN` to 5000; must fit `SUBMIT_MAX_BYTES` | round |
+| `SUBMIT_MAX_BYTES` (anchor `x-submit-max-bytes`) | 64000 | from 5443 to 218351 | Caddy, submission, round |
+| `MIN_ROUND_SPAN` | 24h | at least 24h | round |
+| `RETENTION_DAYS` | 90 | from 1 to 90 | tally |
+
+The Participant app also compiles in R_MIN = 10, so a lower server value
+would not help anyway.
+
+**Raising `R_MAX`.** A submission over a ring of n members is
+19 + 4·⌈3683/3⌉ + 4·⌈32(n+2)/3⌉ bytes (`protocol.SubmitRequestSize`). The
+default 64000 bytes fits rings of up to 1382 members. To allow larger rings,
+first raise `x-submit-max-bytes` to at least the size at the new `R_MAX`
+(for example 218351 for 5000 members), then raise `R_MAX`. The anchor feeds
+Caddy's `max_size`, submission-service's limit and round-service's check, so
+the three cannot disagree; round-service refuses to start if the new `R_MAX`
+does not fit.
 
 
 ## Development
@@ -60,17 +87,22 @@ EdDSA tokens. The tests:
   retention empties rings and keys and deletes published items;
 - check that submission-service logs nothing but its start, and that no
   service logs an identity;
-- connect as each database role and check what it may and may not do.
+- connect as each database role and check what it may and may not do;
+- check that a service refuses settings below the security floors.
 
 ```sh
-make integration  # needs Docker and a free 127.0.0.1:5432; about 30 seconds
+make integration  # needs Docker and a free 127.0.0.1:5432; about 15 seconds
 ```
 
 The services connect to port 5432 because they have no port setting. They are
 built from the working copies through `go.work`, which `make integration`
-writes first. Rounds last eight seconds, not days: the tests set
-`MIN_ROUND_SPAN=3s` and `R_MIN=3`, and restart tally-worker to open or close a
-round at once instead of at its next minute.
+writes first. They run with the spec's defaults, which are also the floors
+(12 members, R_MIN = 10, MIN_ROUND_SPAN = 24h), so rounds are created to last
+a day. The tests end a round early by moving its `closes_at` to now in the
+database, as the postgres superuser, and restart tally-worker to open or close
+a round at once instead of at its next minute. One more test starts round,
+submission and tally with a setting below its floor and checks that each
+stops at once.
 
 ## Private modules
 
