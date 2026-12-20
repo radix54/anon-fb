@@ -44,6 +44,32 @@ make shellcheck # ShellCheck (native if installed, else Docker)
 make fuzz       # run every fuzz target for FUZZTIME (default 30s)
 ```
 
+## Private modules
+
+The libraries (crypto-lrs, crypto-envelope, authkit, anon-fb-protocol) are
+private Go modules, so Go must fetch `github.com/radix54/*` with git instead of
+the public proxy and checksum database. Once per machine:
+
+```sh
+go env -w GOPRIVATE='github.com/radix54/*'
+git config --global url."git@github.com:radix54/".insteadOf "https://github.com/radix54/"
+```
+
+The second line makes git use your SSH key for these repositories. In this
+folder, a `go.work` file (never committed) can list the Go submodules, so that
+`go` uses their working copies instead of fetching them.
+
+Image builds use a token instead: a GitHub token with read-only access to the
+library repositories, taken from `GO_MODULES_TOKEN` and handed to
+`go mod download` as a BuildKit secret, so it never reaches an image layer.
+Keep it in a file only you can read and build with:
+
+```sh
+GO_MODULES_TOKEN="$(cat ~/.config/anon-fb/go_modules_token)" docker compose up -d --build
+```
+
+CI does the same with the repository secret `GO_MODULES_TOKEN`.
+
 ## Authors
 ### Group: Deep Thought
 - 267234 Marco Egidio Pusceddu (@MARCO5P)

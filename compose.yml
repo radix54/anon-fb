@@ -29,12 +29,16 @@ services:
     restart: unless-stopped
 
   participant:
-    build: ./anon-fb-participant
+    build:
+      context: ./anon-fb-participant
+      secrets: [go_modules_token]
     networks: [app]
     restart: unless-stopped
 
   evaluator:
-    build: ./anon-fb-evaluator
+    build:
+      context: ./anon-fb-evaluator
+      secrets: [go_modules_token]
     networks: [app]
     restart: unless-stopped
 
@@ -94,7 +98,9 @@ services:
     restart: "no"
 
   enrollment:
-    build: ./anon-fb-enrollment
+    build:
+      context: ./anon-fb-enrollment
+      secrets: [go_modules_token]
     environment:
       <<: [*db-env, *oidc-env]
       DB_USER: enroll_svc
@@ -110,7 +116,9 @@ services:
     restart: unless-stopped
 
   round:
-    build: ./anon-fb-round
+    build:
+      context: ./anon-fb-round
+      secrets: [go_modules_token]
     environment:
       <<: [*db-env, *oidc-env]
       DB_USER: round_svc
@@ -127,7 +135,9 @@ services:
     restart: unless-stopped
 
   submission:
-    build: ./anon-fb-submission
+    build:
+      context: ./anon-fb-submission
+      secrets: [go_modules_token]
     environment:
       <<: *db-env
       DB_USER: submit_svc
@@ -143,7 +153,9 @@ services:
     restart: unless-stopped
 
   tally:
-    build: ./anon-fb-tally
+    build:
+      context: ./anon-fb-tally
+      secrets: [go_modules_token]
     environment:
       <<: *db-env
       DB_USER: tally_svc
@@ -192,3 +204,7 @@ secrets:
     file: ./secrets/kc_db
   kc_admin:
     file: ./secrets/kc_admin
+  # Build-time only: a GitHub token that reads the private Go modules. It is
+  # taken from the environment of `docker compose build` and never stored.
+  go_modules_token:
+    environment: GO_MODULES_TOKEN
