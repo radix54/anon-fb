@@ -15,7 +15,7 @@ SHELLCHECK_IMAGE ?= koalaman/shellcheck:v0.12.0
 # The files the CI shell job checks.
 SH_FILES = $$(git ls-files '*.sh' '.githooks/*')
 
-.PHONY: all init test vet lint vuln shellcheck fuzz tidy hooks
+.PHONY: all init test vet lint vuln shellcheck fuzz tidy hooks work integration
 
 all: vet test
 
@@ -57,6 +57,17 @@ fuzz:
 
 tidy:
 	$(GO) mod tidy
+
+# go.work stays local (.gitignore): it builds every Go module here against the
+# sibling working copies instead of the versions their go.mod files require.
+work:
+	@test -f go.work || { $(GO) work init && $(GO) work edit -go=1.27; }
+	$(GO) work use $(patsubst %/go.mod,./%,$(wildcard */go.mod))
+
+# Runs whole rounds through the four services against PostgreSQL in Docker
+# (README, "Integration tests"). Needs Docker and a free 127.0.0.1:5432.
+integration: work
+	cd integration && $(GO) test -race -count=1 -v ./...
 
 # Enables the commit-msg hook in .githooks here and in every submodule.
 hooks:
