@@ -2,6 +2,31 @@
 # X25519MLKEM768 (D20). No `log` directive: Caddy writes no access log, so no
 # request to /api/submit is ever recorded with an IP or a time.
 
+{
+	# Caddy's error log records a failed request with the client's IP, port,
+	# headers (User-Agent) and the time. Its own log keeps only what is needed
+	# to debug: level, message, status, method, host and URI (SR9).
+	log default {
+		exclude http.log.error
+	}
+	log errors {
+		include http.log.error
+		format filter {
+			wrap json {
+				time_key ""
+			}
+			fields {
+				request>remote_ip delete
+				request>remote_port delete
+				request>client_ip delete
+				request>headers delete
+				request>tls delete
+				duration delete
+			}
+		}
+	}
+}
+
 (pq_tls) {
 	tls internal {
 		protocols tls1.3
@@ -33,7 +58,8 @@ participant.localhost {
 	}
 	handle /api/submit/* {
 		request_body {
-			max_size 64KB
+			# The same value as the submission service's limit (compose.yml).
+			max_size {$SUBMIT_MAX_BYTES}
 		}
 		reverse_proxy submission:8080 {
 			# Do not forward the client address to the submission service.
