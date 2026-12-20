@@ -37,12 +37,40 @@ submission and tally, each database password into its own service.
 ## Development
 
 ```sh
-make init       # once per clone: install Go tools, enable the commit-msg hook
-make vet test   # vet and run the tests
-make lint       # golangci-lint
-make shellcheck # ShellCheck (native if installed, else Docker)
-make fuzz       # run every fuzz target for FUZZTIME (default 30s)
+make init        # once per clone: install Go tools, enable the commit-msg hook
+make vet test    # vet and run the tests
+make lint        # golangci-lint
+make shellcheck  # ShellCheck (native if installed, else Docker)
+make fuzz        # run every fuzz target for FUZZTIME (default 30s)
+make work        # write go.work: every Go module here builds against its siblings
+make integration # whole rounds through the four services (see below)
 ```
+
+## Integration tests
+
+`integration/` is a Go module whose tests run the four services as processes
+against PostgreSQL 17 in Docker, set up by `postgres/init.sh` as
+`migrate-init` does. A stand-in for Keycloak serves an Ed25519 key and signs
+EdDSA tokens. The tests:
+
+- run a round that reaches t and is published, and one that does not and is
+  discarded, with the Evaluator verifying and decrypting every item;
+- check what each step leaves in the database: a closed round keeps no k_eph
+  and no staged rows, staged rows have no time column and only UUIDv4 IDs, and
+  retention empties rings and keys and deletes published items;
+- check that submission-service logs nothing but its start, and that no
+  service logs an identity;
+- connect as each database role and check what it may and may not do.
+
+```sh
+make integration  # needs Docker and a free 127.0.0.1:5432; about 30 seconds
+```
+
+The services connect to port 5432 because they have no port setting. They are
+built from the working copies through `go.work`, which `make integration`
+writes first. Rounds last eight seconds, not days: the tests set
+`MIN_ROUND_SPAN=3s` and `R_MIN=3`, and restart tally-worker to open or close a
+round at once instead of at its next minute.
 
 ## Private modules
 
