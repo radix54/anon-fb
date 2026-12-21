@@ -88,7 +88,9 @@ EdDSA tokens. The tests:
 - check that submission-service logs nothing but its start, and that no
   service logs an identity;
 - connect as each database role and check what it may and may not do;
-- check that a service refuses settings below the security floors.
+- check that a service refuses settings below the security floors;
+- check that no service depends on the packages that open an item or read a
+  key file (SR4).
 
 ```sh
 make integration  # needs Docker and a free 127.0.0.1:5432; about 15 seconds
@@ -103,6 +105,50 @@ database, as the postgres superuser, and restart tally-worker to open or close
 a round at once instead of at its next minute. One more test starts round,
 submission and tally with a setting below its floor and checks that each
 stops at once.
+
+## End-to-end tests
+
+`integration/e2e/` tests the compose stack from outside, as the two clients
+use it: through Caddy's TLS, Keycloak's login (PKCE) and the public routes,
+with the realm's twelve development Participants and t = 3. The tests:
+
+- run a round that is published and one that is discarded, and try the
+  attacks of the security requirements while each is open: a forged
+  signature, a ring with an outsider in it, a flipped bit in the signature,
+  the ciphertext or the header, a replay, an oversized body, a key file sent
+  as pk_E, and a submission after the close (SR2 to SR5, SR8);
+- check that the staged rows hold no item in the clear and that a closed
+  round keeps no k_eph and no staged rows (SR9);
+- check TLS 1.3 with X25519MLKEM768 on all three sites, and that a TLS 1.2 or
+  classical-only client gets no connection (SR8);
+- check the tokens: EdDSA, audience `apocm-api`, the realm role; and refuse an
+  ID token, a flipped bit, `alg: none`, a foreign key and a wrong role (SR6,
+  SR7);
+- fetch both clients' pages, scripts and WebAssembly modules, and check their
+  types and the security headers;
+- run one round through the real pages in headless Chromium: the Evaluator
+  creates it and saves its key file, three Participants send from their own
+  browsers, and the Evaluator reads the result with the key file. The
+  submissions must carry no Authorization header and no cookie (SR1), and no
+  page may log an error;
+- after the run, check the containers' logs: submission-service logs nothing
+  but its start, Caddy logs no submission and no request time, and nothing
+  logs a user name, a client address or the tests' User-Agent (SR9).
+
+```sh
+docker compose up -d --build
+make e2e  # needs Chromium (set CHROMIUM if it is not on PATH); about a minute
+```
+
+The stack must have no round scheduled or open: the tests create their own,
+and end any they leave open if they fail. As the integration tests do, they
+end a round early by moving its times in the database, as the postgres
+superuser, and restart tally-worker. Chromium trusts Caddy's certificates by
+the hash of their public keys, read from Caddy's local root at the start.
+
+Docker's log driver stamps every container line with the time it was written,
+outside the containers. The tests cannot see that stamp, so they do not check
+it.
 
 ## Private modules
 
