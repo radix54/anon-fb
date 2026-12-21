@@ -15,7 +15,7 @@ SHELLCHECK_IMAGE ?= koalaman/shellcheck:v0.12.0
 # The files the CI shell job checks.
 SH_FILES = $$(git ls-files '*.sh' '.githooks/*')
 
-.PHONY: all init test vet lint vuln shellcheck fuzz tidy hooks work integration
+.PHONY: all init test vet lint vuln shellcheck fuzz tidy hooks work integration e2e
 
 all: vet test
 
@@ -68,6 +68,12 @@ work:
 # (README, "Integration tests"). Needs Docker and a free 127.0.0.1:5432.
 integration: work
 	cd integration && $(GO) test -race -count=1 -v ./...
+
+# Tests the running compose stack from outside, the browser included
+# (README, "End-to-end tests"). Needs `docker compose up -d --build` first,
+# and Chromium.
+e2e: work
+	cd integration && $(GO) test -race -tags e2e -count=1 -v ./e2e/
 
 # Enables the commit-msg hook in .githooks here and in every submodule.
 hooks:
