@@ -60,6 +60,16 @@ Caddy's `max_size`, submission-service's limit and round-service's check, so
 the three cannot disagree; round-service refuses to start if the new `R_MAX`
 does not fit.
 
+## Logs
+
+No container writes a line per submission: Caddy keeps no access log, and
+submission-service logs only its start. Caddy's error log, kept for
+debugging, has no IP, port, header or time of its own (SR9). Docker's log
+driver still stamps every line it stores with the time it was written. Those
+stamps fall only on failed requests and on the services' own events, such as
+a round opening or closing, never on a successful submission, so they are
+left on. Anyone who can read `docker compose logs` sees them.
+
 
 ## Development
 
@@ -147,8 +157,8 @@ superuser, and restart tally-worker. Chromium trusts Caddy's certificates by
 the hash of their public keys, read from Caddy's local root at the start.
 
 Docker's log driver stamps every container line with the time it was written,
-outside the containers. The tests cannot see that stamp, so they do not check
-it.
+outside the containers (see "Logs"). The tests cannot see that stamp, so they
+do not check it.
 
 ## Private modules
 
