@@ -64,8 +64,8 @@ work:
 	@test -f go.work || { $(GO) work init && $(GO) work edit -go=1.27; }
 	$(GO) work use $(patsubst %/go.mod,./%,$(wildcard */go.mod))
 
-# Runs whole rounds through the four services against PostgreSQL in Docker
-# (README, "Integration tests"). Needs Docker and a free 127.0.0.1:5432.
+# Runs whole rounds through the five services against PostgreSQL in Docker
+# (README, "Integration tests"). Needs Docker and port 5432 free.
 integration: work
 	cd integration && $(GO) test -race -count=1 -v ./...
 
