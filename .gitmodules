@@ -37,3 +37,6 @@
 [submodule "anon-fb-service"]
 	path = anon-fb-service
 	url = git@github.com:radix54/anon-fb-service.git
+[submodule "anon-fb-viewer"]
+	path = anon-fb-viewer
+	url = git@github.com:radix54/anon-fb-viewer.git
