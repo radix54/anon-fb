@@ -1,8 +1,13 @@
 # Edge proxy. TLS 1.3 only, and only the hybrid post-quantum key exchange
-# X25519MLKEM768 (D20). No `log` directive: Caddy writes no access log, so no
+# X25519MLKEM768 (D20). No HTTP/3: its 0-RTT data can be replayed (SR8), and
+# TLS over TCP has none here. No `log` directive: Caddy writes no access log, so no
 # request to /api/submit is ever recorded with an IP or a time.
 
 {
+	servers {
+		protocols h1 h2
+	}
+
 	# Caddy's error log records a failed request with the client's IP, port,
 	# headers (User-Agent) and the time. Its own log keeps only what is needed
 	# to debug: level, message, status, method, host and URI (SR9).
@@ -80,6 +85,17 @@ evaluator.localhost {
 	}
 	handle {
 		reverse_proxy evaluator:8080
+	}
+}
+
+# Public: no sign-in, and only GET (FR7).
+viewer.localhost {
+	import pq_tls
+	import security_headers
+	reverse_proxy viewer:8080 {
+		# Do not forward the visitor's address either.
+		header_up -X-Forwarded-For
+		header_up -X-Real-IP
 	}
 }
 
