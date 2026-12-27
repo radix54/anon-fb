@@ -90,10 +90,15 @@ func testPublish(t *testing.T, eve *evaluator, all []*member) {
 	}
 	firstRound.info, firstRound.tag = info, tagOf(t, info, reqs[0])
 
-	attackOpenRound(t, info, all, reqs)
-	checkStaging(t, info, reqs)
+	wantCount(t, info, "open", len(reqs))
+
+	// NFR4: the invalid items are stored and counted too, until the close.
+	stored := len(reqs) + attackOpenRound(t, info, all, reqs)
+	wantCount(t, info, "open", stored)
+	checkStaging(t, info, reqs, stored)
 
 	result := closeRound(t, info, eve, "published")
+	wantCount(t, info, "published", len(items))
 	if result.Threshold != threshold || len(result.Items) != len(items) {
 		t.Fatalf("result: t = %d, %d items; want t = %d, %d items", result.Threshold, len(result.Items), threshold, len(items))
 	}
@@ -122,8 +127,10 @@ func testPublish(t *testing.T, eve *evaluator, all []*member) {
 }
 
 // attackOpenRound tries, against the open round, what the security
-// requirements forbid. reqs were all accepted.
-func attackOpenRound(t *testing.T, info protocol.RoundInfo, all []*member, reqs []protocol.SubmitRequest) {
+// requirements forbid. reqs were all accepted. An item whose signature is
+// invalid is stored like any other and dropped when the round closes: that the
+// result holds only reqs proves it (SR2, SR3). It returns how many it stored.
+func attackOpenRound(t *testing.T, info protocol.RoundInfo, all []*member, reqs []protocol.SubmitRequest) int {
 	t.Helper()
 	// SR8: the same item twice.
 	status, raw := call(t, http.MethodPost, feedbackURL(info), "", reqs[1], nil)
@@ -145,26 +152,25 @@ func attackOpenRound(t *testing.T, info protocol.RoundInfo, all []*member, reqs 
 	if err != nil {
 		t.Fatal(err)
 	}
-	forged := signWith(t, info, sealed(t, info, "Not a member."), ring, pk, sk)
-	status, raw = call(t, http.MethodPost, feedbackURL(info), "", forged, nil)
-	wantError(t, status, raw, http.StatusBadRequest, protocol.CodeInvalidSig)
+	submit(t, info, signWith(t, info, sealed(t, info, "Not a member."), ring, pk, sk))
 
-	// SR2, SR3: one flipped bit in σ, in the ciphertext, or in the header.
-	base := all[4].item(t, info, "Flip me.")
-	flips := map[string]func(r *protocol.SubmitRequest){
-		"signature":  func(r *protocol.SubmitRequest) { r.Signature[len(r.Signature)-1] ^= 1 },
-		"ciphertext": func(r *protocol.SubmitRequest) { r.Envelope[len(r.Envelope)-1] ^= 1 },
-		"header":     func(r *protocol.SubmitRequest) { r.Envelope[20] ^= 1 },
+	// SR2, SR3: one flipped bit in σ or in the ciphertext.
+	flipped := func() protocol.SubmitRequest {
+		r := all[4].item(t, info, "Flip me.")
+		return protocol.SubmitRequest{Envelope: bytes.Clone(r.Envelope), Signature: bytes.Clone(r.Signature)}
 	}
-	for name, flip := range flips {
-		r := protocol.SubmitRequest{Envelope: bytes.Clone(base.Envelope), Signature: bytes.Clone(base.Signature)}
-		flip(&r)
-		status, raw = call(t, http.MethodPost, feedbackURL(info), "", r, nil)
-		refused := isError(raw, protocol.CodeInvalidSig) || isError(raw, protocol.CodeInvalidHeader)
-		if status != http.StatusBadRequest || !refused {
-			t.Errorf("flipped %s: %d %s, want 400 invalid_signature or invalid_header", name, status, raw)
-		}
-	}
+	r := flipped()
+	r.Signature[len(r.Signature)-1] ^= 1
+	submit(t, info, r)
+	r = flipped()
+	r.Envelope[len(r.Envelope)-1] ^= 1
+	submit(t, info, r)
+
+	// One in the header names another round or key: it is refused at once.
+	r = flipped()
+	r.Envelope[20] ^= 1
+	status, raw = call(t, http.MethodPost, feedbackURL(info), "", r, nil)
+	wantError(t, status, raw, http.StatusBadRequest, protocol.CodeInvalidHeader)
 
 	// The body limit: one byte over SUBMIT_MAX_BYTES is refused by Caddy.
 	resp := send(t, stack.client, http.MethodPost, feedbackURL(info), "", bytes.NewReader(make([]byte, 64001)))
@@ -172,15 +178,16 @@ func attackOpenRound(t *testing.T, info protocol.RoundInfo, all []*member, reqs 
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Errorf("a 64001-byte body: %d, want 413", resp.StatusCode)
 	}
+	return 3
 }
 
-// checkStaging checks the open round's staged rows (SR9): one per accepted
-// item, a random record ID, and none holds an item's bytes in the clear.
-func checkStaging(t *testing.T, info protocol.RoundInfo, reqs []protocol.SubmitRequest) {
+// checkStaging checks the open round's staged rows (SR9): one per stored item,
+// a random record ID, and none holds the bytes of an item of reqs in the clear.
+func checkStaging(t *testing.T, info protocol.RoundInfo, reqs []protocol.SubmitRequest, stored int) {
 	t.Helper()
 	rid := "rid=" + info.RoundID
-	if n := mustSQL(t, "SELECT count(*) FROM submissions.staging WHERE rid = :'rid'", rid); n != strconv.Itoa(len(reqs)) {
-		t.Errorf("%s staged rows, want %d", n, len(reqs))
+	if n := mustSQL(t, "SELECT count(*) FROM submissions.staging WHERE rid = :'rid'", rid); n != strconv.Itoa(stored) {
+		t.Errorf("%s staged rows, want %d", n, stored)
 	}
 	if n := mustSQL(t, "SELECT count(*) FROM submissions.staging WHERE rid = :'rid' AND uuid_extract_version(rec_id) <> 4", rid); n != "0" {
 		t.Errorf("%s record IDs are not UUIDv4", n)
@@ -202,7 +209,7 @@ func checkStaging(t *testing.T, info protocol.RoundInfo, reqs []protocol.SubmitR
 }
 
 // testDiscard runs the round that is discarded: two members send three
-// items, below t = 3 signers.
+// items, below t = 3 signers. A forged item of a third does not count.
 func testDiscard(t *testing.T, eve *evaluator, all []*member) {
 	info := eve.createRound(t)
 	openRound(t, info, all[0].token)
@@ -210,6 +217,10 @@ func testDiscard(t *testing.T, eve *evaluator, all []*member) {
 	submit(t, info, first)
 	submit(t, info, all[0].item(t, info, "Second thought."))
 	submit(t, info, all[5].item(t, info, "Short and sweet."))
+	forged := all[6].item(t, info, "Third signer?")
+	forged.Signature[len(forged.Signature)-1] ^= 1
+	submit(t, info, forged)
+	wantCount(t, info, "open", 4)
 
 	// SR5: the same member's tags differ from one round to the next.
 	if bytes.Equal(tagOf(t, info, first), firstRound.tag) {
@@ -217,6 +228,7 @@ func testDiscard(t *testing.T, eve *evaluator, all []*member) {
 	}
 
 	result := closeRound(t, info, eve, "discarded")
+	wantCount(t, info, "discarded", 0)
 	if len(result.Items) != 0 {
 		t.Errorf("a discarded round shows %d items", len(result.Items))
 	}

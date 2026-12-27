@@ -21,10 +21,11 @@ import (
 	"time"
 )
 
-// The three sites Caddy serves.
+// The four sites Caddy serves.
 const (
 	participantSite = "https://participant.localhost"
 	evaluatorSite   = "https://evaluator.localhost"
+	viewerSite      = "https://viewer.localhost"
 	authSite        = "https://auth.localhost"
 )
 
@@ -114,17 +115,28 @@ func compose(args ...string) ([]byte, error) {
 	return composeIn(nil, args...)
 }
 
-// composeIn runs docker compose with stdin and returns its output; the error
-// carries what it wrote to stderr.
+// composeIn runs docker compose with stdin and returns its output.
 func composeIn(stdin io.Reader, args ...string) ([]byte, error) {
-	cmd := exec.Command("docker", append([]string{"compose"}, args...)...) //nolint:gosec // fixed program, arguments from the tests
+	return run(stdin, append([]string{"compose"}, args...)...)
+}
+
+// docker runs a docker command and returns its output.
+func docker(args ...string) (string, error) {
+	out, err := run(nil, args...)
+	return string(out), err
+}
+
+// run runs docker in the main repository with stdin and returns its output;
+// the error carries what it wrote to stderr.
+func run(stdin io.Reader, args ...string) ([]byte, error) {
+	cmd := exec.Command("docker", args...) //nolint:gosec // fixed program, arguments from the tests
 	cmd.Dir = stack.root
 	cmd.Stdin = stdin
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("docker compose %s: %w: %s", strings.Join(args, " "), err, stderr.String())
+		return nil, fmt.Errorf("docker %s: %w: %s", strings.Join(args, " "), err, stderr.String())
 	}
 	return out, nil
 }
@@ -264,7 +276,7 @@ func checkLogs() error {
 			problems = append(problems, "submission logged: "+line)
 		}
 	}
-	for _, svc := range []string{"caddy", "enrollment", "round", "submission", "tally"} {
+	for _, svc := range []string{"caddy", "enrollment", "round", "submission", "tally", "viewer"} {
 		out, err := compose("logs", "--no-color", "--no-log-prefix", "--since", since, svc)
 		if err != nil {
 			return err

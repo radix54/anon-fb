@@ -19,7 +19,7 @@ func TestServicesCannotOpenItems(t *testing.T) {
 		"github.com/radix54/crypto-envelope/kem",
 		"github.com/radix54/crypto-envelope/keyfile",
 	}
-	for _, name := range []string{"enrollment", "round", "submission", "tally"} {
+	for _, name := range serviceNames {
 		cmd := exec.Command("go", "list", "-deps", "./...") //nolint:gosec // fixed arguments
 		cmd.Dir = filepath.Join(sys.root, "anon-fb-"+name)
 		out, err := cmd.Output()

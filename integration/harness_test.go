@@ -3,14 +3,20 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/v2"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -41,10 +47,21 @@ const (
 	image          = "postgres:17"
 )
 
+// The services have no port setting, so the main server and the public replica
+// both use port 5432, on two loopback addresses.
+const (
+	mainHost   = "127.0.0.1"
+	publicHost = "127.0.0.2"
+)
+
+// serviceNames are the services in the order they start: viewer reads tables
+// that round and tally create.
+var serviceNames = []string{"enrollment", "round", "submission", "tally", "viewer"}
+
 // sys is the running system, shared by every test.
 var sys *system
 
-// system is the database container and the four services.
+// system is the two database containers and the five services.
 type system struct {
 	root     string            // the anon-fb checkout
 	dir      string            // secrets and binaries
@@ -52,6 +69,7 @@ type system struct {
 	admin    *pgxpool.Pool     // the postgres superuser, to look inside
 	issuer   *issuer           // the test OIDC issuer
 	services map[string]*service
+	replica  string // the public replica's container
 	cleanup  []func()
 }
 
@@ -81,8 +99,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// start builds the services, starts PostgreSQL, runs postgres/init.sh and
-// starts every service.
+// start builds the services, starts PostgreSQL and its public replica, runs
+// postgres/init.sh and starts every service.
 func start() (*system, error) {
 	root, err := filepath.Abs("..")
 	if err != nil {
@@ -104,12 +122,12 @@ func start() (*system, error) {
 		return s, err
 	}
 	s.cleanup = append(s.cleanup, s.issuer.srv.Close)
-	for _, name := range []string{"enrollment", "round", "submission", "tally"} {
+	for _, name := range serviceNames {
 		if err := s.addService(name); err != nil {
 			return s, err
 		}
 	}
-	for _, name := range []string{"enrollment", "round", "submission", "tally"} {
+	for _, name := range serviceNames {
 		if err := s.services[name].start(); err != nil {
 			return s, err
 		}
@@ -117,7 +135,7 @@ func start() (*system, error) {
 	return s, nil
 }
 
-// stop stops the services and removes the container, the network and the
+// stop stops the services and removes the containers, the network and the
 // temporary files, last made first.
 func (s *system) stop() {
 	for _, svc := range s.services {
@@ -139,8 +157,9 @@ func (s *system) dumpLogs() {
 }
 
 // writeSecrets writes random secrets under the names compose.yml uses: the
-// database passwords as hex, k_S and k_M as 32 raw bytes. The files are world
-// readable so that the postgres user in the container can read them.
+// database passwords as hex, k_S and k_M as 32 raw bytes, and the replica's TLS
+// key and certificate. The files are world readable so that the postgres user
+// in the containers can read them.
 func (s *system) writeSecrets() error {
 	sdir := filepath.Join(s.dir, "secrets")
 	if err := os.Mkdir(sdir, 0o755); err != nil { //nolint:gosec // test secrets, read by the container's postgres user
@@ -152,7 +171,7 @@ func (s *system) writeSecrets() error {
 		s.secrets[name] = path
 		return os.WriteFile(path, value, 0o644) //nolint:gosec // test secrets, see above
 	}
-	for _, name := range []string{"pg_admin", "enroll_db", "round_db", "submit_db", "tally_db", "public_db", "kc_db"} {
+	for _, name := range []string{"pg_admin", "enroll_db", "round_db", "submit_db", "tally_db", "replica_db"} {
 		if err := write(name, []byte(hex.EncodeToString(randomBytes(16)))); err != nil {
 			return err
 		}
@@ -162,7 +181,37 @@ func (s *system) writeSecrets() error {
 			return err
 		}
 	}
-	return nil
+	key, cert, err := certificate()
+	if err != nil {
+		return err
+	}
+	return errors.Join(write("db_tls_key", key), write("db_tls_crt", cert))
+}
+
+// certificate makes the replica's key and self-signed certificate in PEM, as
+// scripts/gen-secrets.sh does, but for the address the replica has here.
+func certificate() (key, cert []byte, err error) {
+	sk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(sk)
+	if err != nil {
+		return nil, nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "anon-fb integration tests"},
+		IPAddresses:  []net.IP{net.ParseIP(publicHost)},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	crt, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, sk.Public(), sk)
+	if err != nil {
+		return nil, nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: crt}), nil
 }
 
 // url returns the address of path on an HTTP service.
@@ -178,15 +227,18 @@ func (s *system) password(name string) string {
 }
 
 // startPostgres starts postgres:17 on a private network, where the init
-// script finds it as "postgres", publishes it on 127.0.0.1:5432 and runs
-// postgres/init.sh in a second container, as compose's migrate-init does.
+// script finds it as "postgres", and runs postgres/init.sh in a second
+// container, as compose's migrate-init does. Then it starts the public replica
+// with postgres/public/start.sh. Both servers use the repository's own
+// pg_hba.conf files.
 func (s *system) startPostgres() error {
-	// The services connect to port 5432 only: they have no port setting.
-	ln, err := net.Listen("tcp", "127.0.0.1:"+postgresPort)
-	if err != nil {
-		return fmt.Errorf("127.0.0.1:%s is taken, stop the local PostgreSQL: %w", postgresPort, err)
+	for _, host := range []string{mainHost, publicHost} {
+		ln, err := net.Listen("tcp", host+":"+postgresPort)
+		if err != nil {
+			return fmt.Errorf("%s:%s is taken, stop the local PostgreSQL or the Compose stack: %w", host, postgresPort, err)
+		}
+		_ = ln.Close()
 	}
-	_ = ln.Close()
 	suffix := hex.EncodeToString(randomBytes(4))
 	network, container := "anon-fb-it-"+suffix, "anon-fb-it-pg-"+suffix
 	if _, err := docker("network", "create", network); err != nil {
@@ -194,12 +246,15 @@ func (s *system) startPostgres() error {
 	}
 	s.cleanup = append(s.cleanup, func() { _, _ = docker("network", "rm", network) })
 	secretsMount := filepath.Join(s.dir, "secrets") + ":/run/secrets:ro"
+	conf := filepath.Join(s.root, "postgres")
+	const hba = ":/etc/postgresql/pg_hba.conf:ro"
 	if _, err := docker("run", "-d", "--name", container, "--network", network, "--network-alias", "postgres",
 		"-e", "POSTGRES_PASSWORD_FILE=/run/secrets/pg_admin", "-v", secretsMount,
-		"-p", "127.0.0.1:"+postgresPort+":5432", image); err != nil {
+		"-v", filepath.Join(conf, "pg_hba.conf")+hba, "-p", mainHost+":"+postgresPort+":5432",
+		image, "postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf"); err != nil {
 		return err
 	}
-	s.cleanup = append(s.cleanup, func() { _, _ = docker("rm", "-f", container) })
+	s.cleanup = append(s.cleanup, func() { _, _ = docker("rm", "-f", "-v", container) })
 
 	// The image's first start runs a server on a socket only, then restarts:
 	// a TCP connection from here works only once the real server is up.
@@ -207,7 +262,7 @@ func (s *system) startPostgres() error {
 	if err := waitFor(60*time.Second, func() error { return ping(ctx, s.adminURL("postgres")) }); err != nil {
 		return fmt.Errorf("postgres did not start: %w", err)
 	}
-	out, err := docker("run", "--rm", "--network", network, "-v", filepath.Join(s.root, "postgres")+":/init:ro",
+	out, err := docker("run", "--rm", "--network", network, "-v", conf+":/init:ro",
 		"-v", secretsMount, "--entrypoint", "/bin/sh", image, "/init/init.sh")
 	if err != nil {
 		return fmt.Errorf("init.sh: %w", err)
@@ -220,12 +275,31 @@ func (s *system) startPostgres() error {
 		return err
 	}
 	s.admin = admin
+
+	s.replica = container + "-public"
+	if _, err := docker("run", "-d", "--name", s.replica, "--network", network, "--user", "postgres",
+		"-v", secretsMount, "-v", filepath.Join(conf, "public")+":/public:ro",
+		"-v", filepath.Join(conf, "public", "pg_hba.conf")+hba, "-p", publicHost+":"+postgresPort+":5432",
+		"--entrypoint", "/bin/sh", image, "/public/start.sh"); err != nil {
+		return err
+	}
+	s.cleanup = append(s.cleanup, func() { _, _ = docker("rm", "-f", "-v", s.replica) })
+	if err := waitFor(60*time.Second, func() error { return ping(ctx, s.publicURL()) }); err != nil {
+		logs, _ := docker("logs", s.replica)
+		return fmt.Errorf("the public replica did not start: %w\n%s", err, logs)
+	}
 	return nil
 }
 
 // adminURL is the postgres superuser's connection string for database db.
 func (s *system) adminURL(db string) string {
-	return "postgres://postgres:" + s.password("pg_admin") + "@127.0.0.1:" + postgresPort + "/" + db + "?sslmode=disable"
+	return "postgres://postgres:" + s.password("pg_admin") + "@" + mainHost + ":" + postgresPort + "/" + db + "?sslmode=disable"
+}
+
+// publicURL is the connection string anyone may use on the public replica: no
+// password, and the server's certificate to check.
+func (s *system) publicURL() string {
+	return "postgres://viewer@" + publicHost + ":" + postgresPort + "/apocm?sslmode=verify-full&sslrootcert=" + s.secrets["db_tls_crt"]
 }
 
 // ping connects once to url.
@@ -319,7 +393,7 @@ type service struct {
 // gives it, but with the test's secrets and issuer.
 func (s *system) addService(name string) error {
 	bin := filepath.Join(s.dir, "anon-fb-"+name)
-	build := exec.Command("go", "build", "-o", bin, "./cmd/anon-fb-"+name) //nolint:gosec // one of the four services, by name
+	build := exec.Command("go", "build", "-o", bin, "./cmd/anon-fb-"+name) //nolint:gosec // one of the services, by name
 	build.Dir = filepath.Join(s.root, "anon-fb-"+name)
 	if out, err := build.CombinedOutput(); err != nil {
 		return fmt.Errorf("build %s: %w\n%s", name, err, out)
@@ -328,9 +402,12 @@ func (s *system) addService(name string) error {
 	// environment reaches it.
 	role := map[string]string{"enrollment": "enroll", "round": "round", "submission": "submit", "tally": "tally"}[name]
 	env := []string{
-		"DB_HOST=127.0.0.1", "DB_NAME=apocm",
+		"DB_HOST=" + mainHost, "DB_NAME=apocm",
 		"DB_USER=" + role + "_svc", "DB_PASSWORD_FILE=" + s.secrets[role+"_db"],
 		"OIDC_ISSUER=" + issuerName, "OIDC_AUDIENCE=" + audience, "OIDC_JWKS_URL=" + s.issuer.srv.URL,
+	}
+	if name == "viewer" { // the public replica, no password and no sign-in
+		env = []string{"DB_HOST=" + publicHost, "DB_NAME=apocm", "DB_USER=viewer", "DB_CA_FILE=" + s.secrets["db_tls_crt"]}
 	}
 	svc := &service{name: name, bin: bin, logs: &syncBuffer{}}
 	if name != "tally" {

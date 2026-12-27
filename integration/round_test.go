@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ const (
 	keyPath    = "/api/enroll/v1/me/key"
 	roundsPath = "/api/rounds/v1/rounds"
 	openPath   = "/api/rounds/v1/rounds/open"
+	viewerPath = "/api/viewer/v1/rounds"
 )
 
 // member is a Participant: a subject, a token and, once enrolled, the LSAG
@@ -47,7 +49,7 @@ type evaluator struct {
 	ek         []byte // pk_E
 }
 
-// TestRoundLifecycle runs two rounds through the four services: one that
+// TestRoundLifecycle runs two rounds through the five services: one that
 // reaches the threshold and is published, one that does not and is
 // discarded. Then it moves both past retention and checks that the purges
 // erase them. Each step needs the ones before it, so a failure stops the run.
@@ -78,10 +80,12 @@ func TestRoundLifecycle(t *testing.T) {
 	}
 }
 
-// testEnroll enrolls members. A second enrollment, a key read before
-// enrolling and an Evaluator's token are refused.
+// testEnroll enrolls members. A second enrollment, a key read or a departure
+// before enrolling and an Evaluator's token are refused.
 func testEnroll(t *testing.T, members []*member, eve *evaluator) {
 	status, raw := call(t, http.MethodGet, sys.url("enrollment", keyPath), members[0].token, nil, nil)
+	wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
+	status, raw = call(t, http.MethodDelete, sys.url("enrollment", enrollPath), members[0].token, nil, nil)
 	wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
 	for _, m := range members {
 		m.enroll(t)
@@ -94,8 +98,9 @@ func testEnroll(t *testing.T, members []*member, eve *evaluator) {
 }
 
 // testPublish runs a round in which three members submit four items, so it
-// reaches t = 3 and is published. The Evaluator then verifies and decrypts
-// every item. It returns the round.
+// reaches t = 3 and is published. A forged fifth item is counted while the round
+// is open (NFR4) and dropped when it closes. The Evaluator then verifies and
+// decrypts every item. It returns the round.
 func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member) protocol.RoundInfo {
 	info := eve.createRound(t)
 	if len(info.Ring) != rMin+1 {
@@ -122,8 +127,12 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 	status, raw = call(t, http.MethodGet, sys.url("round", openPath), members[0].token, nil, nil)
 	wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
 
+	// While the round is open nobody enrolls or leaves.
 	openRound(t, info, members[0].token)
+	wantCount(t, info, "open", 0)
 	status, raw = call(t, http.MethodPost, sys.url("enrollment", enrollPath), members[rMin+1].token, nil, nil)
+	wantError(t, status, raw, http.StatusConflict, protocol.CodeRoundIsOpen)
+	status, raw = call(t, http.MethodDelete, sys.url("enrollment", enrollPath), members[4].token, nil, nil)
 	wantError(t, status, raw, http.StatusConflict, protocol.CodeRoundIsOpen)
 
 	sent := map[string]string{} // message by receipt
@@ -132,14 +141,15 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 	}
 	status, raw = call(t, http.MethodPost, feedbackURL(info), "", reqs[1], nil)
 	wantError(t, status, raw, http.StatusConflict, protocol.CodeDuplicate)
-	forged := protocol.SubmitRequest{Envelope: reqs[2].Envelope, Signature: bytes.Clone(reqs[2].Signature)}
-	forged.Signature[len(forged.Signature)-1] ^= 1
-	status, raw = call(t, http.MethodPost, feedbackURL(info), "", forged, nil)
-	wantError(t, status, raw, http.StatusBadRequest, protocol.CodeInvalidSig)
+	wantCount(t, info, "open", len(reqs))
+
+	// NFR4: a forged item is stored and counted like any other.
+	submit(t, info, forge(reqs[2]))
+	wantCount(t, info, "open", len(reqs)+1)
 
 	// SR9: the staged rows carry no time and random record IDs.
-	if n := count(t, "SELECT count(*) FROM submissions.staging WHERE rid = $1", rid); n != len(reqs) {
-		t.Errorf("%d staged rows, want %d", n, len(reqs))
+	if n := count(t, "SELECT count(*) FROM submissions.staging WHERE rid = $1", rid); n != len(reqs)+1 {
+		t.Errorf("%d staged rows, want %d", n, len(reqs)+1)
 	}
 	if n := count(t, "SELECT count(*) FROM submissions.staging WHERE rid = $1 AND uuid_extract_version(rec_id) <> 4", rid); n != 0 {
 		t.Errorf("%d record IDs are not UUIDv4", n)
@@ -148,6 +158,7 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 		WHERE table_schema = 'submissions' AND (data_type LIKE 'time%' OR data_type IN ('date', 'interval'))`); n != 0 {
 		t.Errorf("the submissions schema has %d time columns", n)
 	}
+	checkPublicRound(t, info, eve, len(reqs)+1)
 
 	result := closeRound(t, info, eve, "published")
 	if result.Threshold != threshold || len(result.Items) != len(items) {
@@ -165,6 +176,15 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 	}
 	if len(authors) != 3 {
 		t.Errorf("%d distinct authors, want 3", len(authors))
+	}
+
+	// Anyone sees the same items, in the same order, and no forged one.
+	wantCount(t, info, "published", len(items))
+	page := publicRecords(t, info)
+	if len(page.Staged) != 0 || !slices.EqualFunc(page.Items, result.Items, func(a, b protocol.Item) bool {
+		return bytes.Equal(a.Receipt, b.Receipt) && bytes.Equal(a.Envelope, b.Envelope) && bytes.Equal(a.Signature, b.Signature)
+	}) {
+		t.Errorf("the public page shows %d items and %d staged records, not the Evaluator's %d items", len(page.Items), len(page.Staged), len(result.Items))
 	}
 
 	// Only the Evaluator who created the round reads its result (SR7).
@@ -186,22 +206,33 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 }
 
 // testDiscard runs a round in which two members submit three items: below
-// t = 3 signers, so tally-worker discards it and publishes nothing. It
-// returns the round.
+// t = 3 signers, so tally-worker discards it and publishes nothing. Forged
+// items from a third member do not change that. It returns the round.
 func testDiscard(t *testing.T, eve *evaluator, members []*member) protocol.RoundInfo {
-	// No round is open now, so the last member can enroll.
-	last := members[rMin+1]
+	// No round is open now, so the last member can enroll, and another leave.
+	last, gone := members[rMin+1], members[5]
 	last.enroll(t)
+	gone.leave(t)
 	info := eve.createRound(t)
-	if len(info.Ring) != rMin+2 {
-		t.Fatalf("the ring has %d members, want the %d enrolled", len(info.Ring), rMin+2)
+	if len(info.Ring) != rMin+1 {
+		t.Fatalf("the ring has %d members, want the %d enrolled", len(info.Ring), rMin+1)
+	}
+	if slices.ContainsFunc(info.Ring, func(pk []byte) bool { return bytes.Equal(pk, gone.pk) }) {
+		t.Error("the ring still has the key of a Participant who left")
 	}
 	openRound(t, info, last.token)
 	submit(t, info, members[3].item(t, info, "First thought."))
 	submit(t, info, members[3].item(t, info, "Second thought."))
 	submit(t, info, last.item(t, info, "Short and sweet."))
+	submit(t, info, forge(members[4].item(t, info, "Third signer?")))
+	submit(t, info, forge(members[6].item(t, info, "Fourth signer?")))
+	wantCount(t, info, "open", 5)
 
 	result := closeRound(t, info, eve, "discarded")
+	wantCount(t, info, "discarded", 0)
+	if page := publicRecords(t, info); len(page.Items)+len(page.Staged) != 0 {
+		t.Error("the public page shows records of a discarded round")
+	}
 	if len(result.Items) != 0 {
 		t.Errorf("a discarded round shows %d items", len(result.Items))
 	}
@@ -248,6 +279,18 @@ func testRetention(t *testing.T, eve *evaluator, rounds ...protocol.RoundInfo) {
 	if result.Round.State != "published" || len(result.Round.Ring) != 0 || len(result.Round.EvaluatorKey) != 0 || len(result.Items) != 0 {
 		t.Errorf("past retention the result still shows a ring, a key or items")
 	}
+	for _, info := range rounds {
+		eventually(t, "the public page forgets the round", func() error {
+			var public protocol.RoundInfo
+			if status, raw := call(t, http.MethodGet, publicURL(info, ""), "", nil, &public); status != http.StatusOK {
+				return fmt.Errorf("%d %s", status, raw)
+			}
+			if n := len(publicRecords(t, info).Items); len(public.Ring) != 0 || len(public.EvaluatorKey) != 0 || n != 0 {
+				return fmt.Errorf("it shows %d keys and %d items", len(public.Ring), n)
+			}
+			return nil
+		})
+	}
 }
 
 // testLogs checks what the services wrote: submission-service only its start
@@ -284,6 +327,96 @@ func (m *member) enroll(t *testing.T) {
 		t.Fatalf("the key of %s does not match its enrollment", m.sub)
 	}
 	m.pk, m.sk = key.PublicKey, key.SecretKey
+}
+
+// leave deletes m's key pair, as the participant client does between rounds:
+// the key is gone, and there is nothing left to leave.
+func (m *member) leave(t *testing.T) {
+	t.Helper()
+	if status, raw := call(t, http.MethodDelete, sys.url("enrollment", enrollPath), m.token, nil, nil); status != http.StatusNoContent {
+		t.Fatalf("leave %s: %d %s", m.sub, status, raw)
+	}
+	status, raw := call(t, http.MethodGet, sys.url("enrollment", keyPath), m.token, nil, nil)
+	wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
+	status, raw = call(t, http.MethodDelete, sys.url("enrollment", enrollPath), m.token, nil, nil)
+	wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
+	if n := count(t, "SELECT count(*) FROM enrollment.participant_keys WHERE sub = $1", m.sub); n != 0 {
+		t.Errorf("%s left and still has %d keys", m.sub, n)
+	}
+}
+
+// forge returns req with one bit of its signature flipped: every size and
+// header is right, so only the check at the close can tell.
+func forge(req protocol.SubmitRequest) protocol.SubmitRequest {
+	sig := bytes.Clone(req.Signature)
+	sig[len(sig)-1] ^= 1
+	return protocol.SubmitRequest{Envelope: req.Envelope, Signature: sig}
+}
+
+// wantCount waits until the viewer, which needs no token, shows the round in
+// state with n items (NFR4). The replica and the viewer's cache are a moment
+// behind the main server.
+func wantCount(t *testing.T, info protocol.RoundInfo, state string, n int) {
+	t.Helper()
+	eventually(t, "the live count", func() error {
+		var got protocol.RoundCount
+		if status, raw := call(t, http.MethodGet, publicURL(info, "/count"), "", nil, &got); status != http.StatusOK {
+			return fmt.Errorf("%d %s", status, raw)
+		}
+		if want := (protocol.RoundCount{RoundID: info.RoundID, State: state, Count: n}); got != want {
+			return fmt.Errorf("got %+v, want %+v", got, want)
+		}
+		return nil
+	})
+}
+
+// checkPublicRound checks what anyone sees of an open round (FR7): the
+// parameters and the roster of info, n encrypted records, and nothing that
+// names the Evaluator or a Participant.
+func checkPublicRound(t *testing.T, info protocol.RoundInfo, eve *evaluator, n int) {
+	t.Helper()
+	var got protocol.RoundInfo
+	status, raw := call(t, http.MethodGet, publicURL(info, ""), "", nil, &got)
+	if status != http.StatusOK {
+		t.Fatalf("the public round: %d %s", status, raw)
+	}
+	if got.State != "open" || !got.OpensAt.Equal(info.OpensAt) || !got.ClosesAt.Equal(info.ClosesAt) ||
+		!bytes.Equal(got.EvaluatorKey, info.EvaluatorKey) || !bytes.Equal(got.EvaluatorKeyHash, info.EvaluatorKeyHash) ||
+		!slices.EqualFunc(got.Ring, info.Ring, bytes.Equal) {
+		t.Errorf("the public round differs from the one the Evaluator created: %s", raw)
+	}
+	var list []protocol.PublicRound
+	status, rawList := call(t, http.MethodGet, sys.url("viewer", viewerPath), "", nil, &list)
+	i := slices.IndexFunc(list, func(r protocol.PublicRound) bool { return r.RoundID == info.RoundID })
+	if status != http.StatusOK || i < 0 || list[i].Count != n || list[i].RingSize != len(info.Ring) {
+		t.Errorf("the public list: %d %s", status, rawList)
+	}
+	if all := string(raw) + string(rawList); strings.Contains(all, eve.sub) || strings.Contains(all, "participant-") {
+		t.Error("the public API names a user")
+	}
+	page := publicRecords(t, info)
+	if len(page.Staged) != n || len(page.Items) != 0 {
+		t.Errorf("the public page shows %d staged records and %d items, want %d and 0", len(page.Staged), len(page.Items), n)
+	}
+}
+
+// publicRecords reads a round's first page of records, which holds all of them
+// in these tests.
+func publicRecords(t *testing.T, info protocol.RoundInfo) protocol.RecordPage {
+	t.Helper()
+	var page protocol.RecordPage
+	if status, raw := call(t, http.MethodGet, publicURL(info, "/records"), "", nil, &page); status != http.StatusOK {
+		t.Fatalf("the public records: %d %s", status, raw)
+	}
+	if page.Next != "" {
+		t.Errorf("the page of %d records names a next one", len(page.Staged)+len(page.Items))
+	}
+	return page
+}
+
+// publicURL is a viewer route of the round: "", "/count" or "/records".
+func publicURL(info protocol.RoundInfo, route string) string {
+	return sys.url("viewer", viewerPath+"/"+info.RoundID+route)
 }
 
 // item builds what the participant client sends for msg: the padded message

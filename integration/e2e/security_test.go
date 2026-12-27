@@ -14,12 +14,13 @@ import (
 	"testing"
 )
 
-// sites are the three names Caddy serves.
-var sites = []string{participantSite, evaluatorSite, authSite}
+// sites are the names Caddy serves.
+var sites = []string{participantSite, evaluatorSite, viewerSite, authSite}
 
 // TestTransport checks SR8 on every site: TLS 1.3 with the hybrid
 // X25519MLKEM768 key exchange is used, and a client that offers only TLS 1.2
-// or only a classical group gets no connection.
+// or only a classical group gets no connection. No site offers HTTP/3, whose
+// 0-RTT data can be replayed.
 func TestTransport(t *testing.T) {
 	refused := map[string]*tls.Config{
 		"TLS 1.2":     {MaxVersion: tls.VersionTLS12},
@@ -32,6 +33,9 @@ func TestTransport(t *testing.T) {
 		if resp.TLS.Version != tls.VersionTLS13 || resp.TLS.CurveID != tls.X25519MLKEM768 {
 			t.Errorf("%s: %s with %s, want TLS 1.3 with X25519MLKEM768", site,
 				tls.VersionName(resp.TLS.Version), resp.TLS.CurveID)
+		}
+		if h3 := resp.Header.Get("Alt-Svc"); h3 != "" {
+			t.Errorf("%s offers %s", site, h3)
 		}
 		for name, conf := range refused {
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, site+"/", nil)
@@ -95,10 +99,11 @@ func TestTokens(t *testing.T) {
 	}
 }
 
-// TestPages fetches each client's page and files through Caddy, checks their
-// types, and checks the security headers there and on the API routes.
+// TestPages fetches each site's page and files through Caddy, checks their
+// types, and checks the security headers there and on the API routes. The
+// clients' API wants a token; the viewer's takes none, and only GET.
 func TestPages(t *testing.T) {
-	files := map[string]string{
+	client := map[string]string{
 		"/":             "text/html",
 		"/app.js":       "text/javascript",
 		"/oidc.js":      "text/javascript",
@@ -106,7 +111,14 @@ func TestPages(t *testing.T) {
 		"/style.css":    "text/css",
 		"/app.wasm":     "application/wasm",
 	}
-	for _, site := range []string{participantSite, evaluatorSite} {
+	viewer := map[string]string{
+		"/":          "text/html",
+		"/app.js":    "text/javascript",
+		"/style.css": "text/css",
+		"/db.crt":    "application/x-pem-file",
+		viewerPath:   "application/json",
+	}
+	for site, files := range map[string]map[string]string{participantSite: client, evaluatorSite: client, viewerSite: viewer} {
 		for path, want := range files {
 			resp := send(t, stack.client, http.MethodGet, site+path, "", nil)
 			raw := readBody(t, resp)
@@ -114,6 +126,14 @@ func TestPages(t *testing.T) {
 				t.Errorf("%s%s: %d, %q, %d bytes", site, path, resp.StatusCode, resp.Header.Get("Content-Type"), len(raw))
 			}
 			checkHeaders(t, site+path, resp.Header)
+		}
+		if site == viewerSite {
+			resp := send(t, stack.client, http.MethodPost, site+viewerPath, "", strings.NewReader("{}"))
+			readBody(t, resp)
+			if resp.StatusCode != http.StatusMethodNotAllowed {
+				t.Errorf("POST %s%s: %d, want 405", site, viewerPath, resp.StatusCode)
+			}
+			continue
 		}
 		// An API answer comes from a service, and carries the same headers.
 		resp := send(t, stack.client, http.MethodGet, site+roundsPath, "", nil)
@@ -125,7 +145,7 @@ func TestPages(t *testing.T) {
 	}
 }
 
-// checkHeaders checks the headers Caddy adds to both clients' sites.
+// checkHeaders checks the headers Caddy adds to every site but Keycloak's.
 func checkHeaders(t *testing.T, where string, h http.Header) {
 	t.Helper()
 	want := map[string]string{

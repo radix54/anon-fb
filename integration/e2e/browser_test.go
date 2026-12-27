@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,8 +27,10 @@ import (
 // TestBrowser runs one round through the real pages in headless Chromium:
 // the Evaluator creates it and saves its key file, three Participants send
 // feedback from their own browsers, and after the close the Evaluator reads
-// the result with the key file. The submissions must go out with no token
-// and no cookie (SR1), and no page may log an error, such as a blocked
+// the result with the key file. A visitor who never signs in sees the count
+// rise with each item (NFR4) and, after the close, the receipts (FR7). Then a
+// Participant leaves and enrolls again. The submissions must go out with no
+// token and no cookie (SR1), and no page may log an error, such as a blocked
 // resource under the Content Security Policy.
 //
 // CHROMIUM, if set, is the browser to run; otherwise chromedp looks for one.
@@ -71,8 +74,12 @@ func TestBrowser(t *testing.T) {
 	mustSQL(t, "UPDATE rounds.rounds SET opens_at = now() WHERE rid = :'rid'", "rid="+rid)
 	restartAndSettle(t, rid, "open")
 
+	// Anyone may watch: this browser never signs in.
+	visitor := b.start(t)
+	b.watch(visitor, t, rid, "0", time.Minute)
+
 	// Three Participants check the fingerprint and send one item each.
-	messages := make([]string, 3)
+	messages, receipts := make([]string, 3), make([]string, 3)
 	for i := range messages {
 		user := participantName(i + 1)
 		messages[i] = fmt.Sprintf("Browser feedback from Participant %d.", i+1)
@@ -86,10 +93,16 @@ func TestBrowser(t *testing.T) {
 			chromedp.Click(css("#send")),
 			chromedp.WaitVisible(css("#sent")),
 		)
-		if b.text(p, t, "#receipt") == "" || b.eval(p, t, `!document.getElementById("receipt-warning").hidden`) {
+		receipts[i] = b.text(p, t, "#receipt")
+		b.live(visitor, t, strconv.Itoa(i+1), 2*time.Second)
+		if receipts[i] == "" || b.eval(p, t, `!document.getElementById("receipt-warning").hidden`) {
 			t.Errorf("%s got no receipt, or one that differs from its own", user)
 		}
 	}
+
+	// The visitor's page asks for the count every second: it must not while a
+	// container restarts (see navigate).
+	navigate(visitor, t, "about:blank")
 
 	// The round closes; the Evaluator opens the result with the key file.
 	mustSQL(t, "UPDATE rounds.rounds SET closes_at = now() WHERE rid = :'rid'", "rid="+rid)
@@ -121,7 +134,56 @@ func TestBrowser(t *testing.T) {
 			t.Errorf("the result does not show %q", msg)
 		}
 	}
+
+	// The visitor finds every receipt among the published items.
+	b.watch(visitor, t, rid, "3", time.Minute)
+	b.do(visitor, t, chromedp.WaitVisible(css("#records details")))
+	records := b.text(visitor, t, "#records")
+	for i, receipt := range receipts {
+		if !strings.Contains(records, strings.ReplaceAll(receipt, " ", "")) {
+			t.Errorf("the public page does not show receipt %d, %s", i+1, receipt)
+		}
+	}
+
+	// Between rounds a Participant may leave, after confirming, and come back.
+	p := b.open(t, participantSite, participantName(participants))
+	members = nil // this one is about to get a new key
+	b.do(p, t, chromedp.WaitVisible(css("#leave")))
+	b.eval(p, t, `(() => { window.confirm = () => (window.asked = true); return true; })()`)
+	b.do(p, t, chromedp.Click(css("#leave-button")), chromedp.WaitVisible(css("#enroll")))
+	if !b.eval(p, t, `window.asked === true`) {
+		t.Error("the page deleted a key without asking")
+	}
+	b.do(p, t, chromedp.Click(css("#enroll-button")), chromedp.WaitVisible(css("#leave")))
 	b.check(t, len(messages))
+}
+
+// watch opens the public page, which shows the open round, or else the newest,
+// and waits until it shows round rid with the count.
+func (b *browsers) watch(ctx context.Context, t *testing.T, rid, count string, within time.Duration) {
+	t.Helper()
+	navigate(ctx, t, viewerSite+"/")
+	b.do(ctx, t, chromedp.WaitVisible(css("#round")))
+	if shown := b.text(ctx, t, "#rid"); shown != rid {
+		t.Fatalf("the public page shows round %s, want %s", shown, rid)
+	}
+	b.live(ctx, t, count, within)
+}
+
+// live waits until the count on the public page is want.
+func (b *browsers) live(ctx context.Context, t *testing.T, want string, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		got := b.text(ctx, t, "#live")
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the public page shows %q items after %s, want %s", got, within, want)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // browsers starts one Chromium per user, each with a fresh profile, and
@@ -154,9 +216,8 @@ func newBrowsers(t *testing.T) *browsers {
 	}
 }
 
-// open starts a browser, opens site and signs user in through Keycloak's
-// login page. It returns once the page shows the user signed in.
-func (b *browsers) open(t *testing.T, site, user string) context.Context {
+// start starts a browser with a fresh profile and records what its pages do.
+func (b *browsers) start(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := chromedp.NewContext(b.alloc)
 	t.Cleanup(cancel)
@@ -171,6 +232,14 @@ func (b *browsers) open(t *testing.T, site, user string) context.Context {
 	if _, err := chromedp.Call(ctx, cdplog.Enable, cdp.Empty{}); err != nil {
 		t.Fatal(err)
 	}
+	return ctx
+}
+
+// open starts a browser, opens site and signs user in through Keycloak's
+// login page. It returns once the page shows the user signed in.
+func (b *browsers) open(t *testing.T, site, user string) context.Context {
+	t.Helper()
+	ctx := b.start(t)
 	navigate(ctx, t, site+"/")
 	b.do(ctx, t,
 		chromedp.WaitVisible(css("#sign-in")),
