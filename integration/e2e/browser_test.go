@@ -350,9 +350,7 @@ func (b *browsers) listen(ev any) {
 	defer b.mu.Unlock()
 	switch ev := ev.(type) {
 	case *cdplog.EventEntryAdded:
-		// The pages declare no icon, so Chromium's own guess at one gets a 404:
-		// that is the only error a page may log.
-		if ev.Entry.Level == cdplog.EntryLevelError && !strings.HasSuffix(ev.Entry.URL, "/favicon.ico") {
+		if ev.Entry.Level == cdplog.EntryLevelError && !expected404(ev.Entry) {
 			b.problems = append(b.problems, fmt.Sprintf("%s: %s", ev.Entry.URL, ev.Entry.Text))
 		}
 	case *runtime.EventExceptionThrown:
@@ -368,6 +366,14 @@ func (b *browsers) listen(ev any) {
 	case *network.EventRequestWillBeSentExtraInfo:
 		b.sent[ev.RequestID] = ev.Headers
 	}
+}
+
+// expected404 reports whether Chromium logged one of the only two errors a
+// page may cause, both a 404: its own guess at an icon, which no page
+// declares, and the open round while there is none.
+func expected404(e *cdplog.Entry) bool {
+	return strings.Contains(e.Text, "status of 404") &&
+		(strings.HasSuffix(e.URL, "/favicon.ico") || e.URL == participantSite+openPath)
 }
 
 // check fails the test if a page logged an error, or if the submissions
