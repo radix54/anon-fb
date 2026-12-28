@@ -15,7 +15,7 @@ SHELLCHECK_IMAGE ?= koalaman/shellcheck:v0.12.0
 # The files the CI shell job checks.
 SH_FILES = $$(git ls-files '*.sh' '.githooks/*')
 
-.PHONY: all init test vet lint vuln shellcheck fuzz tidy hooks work integration e2e
+.PHONY: all init test vet lint vuln shellcheck fuzz tidy hooks work integration e2e test-users remove-test-users
 
 all: vet test
 
@@ -74,6 +74,15 @@ integration: work
 # and Chromium.
 e2e: work
 	cd integration && $(GO) test -race -tags e2e -count=1 -v ./e2e/
+
+# Adds N enrolled test Participants and a test Evaluator to the running stack
+# (README, "Test users"), and removes them.
+N ?= 12
+test-users: work
+	cd integration && $(GO) run ./cmd/test-users add $(N)
+
+remove-test-users: work
+	cd integration && $(GO) run ./cmd/test-users remove
 
 # Enables the commit-msg hook in .githooks here and in every submodule.
 hooks:

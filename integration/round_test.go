@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/mlkem"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -49,12 +51,13 @@ type evaluator struct {
 	ek         []byte // pk_E
 }
 
-// TestRoundLifecycle runs two rounds through the five services: one that
-// reaches the threshold and is published, one that does not and is
-// discarded. Then it moves both past retention and checks that the purges
-// erase them. Each step needs the ones before it, so a failure stops the run.
+// TestRoundLifecycle runs three rounds through the five services: one that
+// reaches the threshold and is published, one that does not and is discarded,
+// and one discarded at its opening, because too few Participants are enrolled.
+// Then it moves all of them past retention and checks that nothing is left.
+// Each step needs the ones before it, so a failure stops the run.
 func TestRoundLifecycle(t *testing.T) {
-	members := make([]*member, rMin+2)
+	members := make([]*member, rMin+3)
 	for i := range members {
 		sub := fmt.Sprintf("participant-%d", i)
 		members[i] = &member{sub: sub, token: sys.issuer.token(sub, "participant")}
@@ -62,15 +65,17 @@ func TestRoundLifecycle(t *testing.T) {
 	eve := &evaluator{sub: "evaluator-eve", token: sys.issuer.token("evaluator-eve", "evaluator")}
 	mallory := sys.issuer.token("evaluator-mallory", "evaluator")
 
-	var published, discarded protocol.RoundInfo
+	var rounds [3]protocol.RoundInfo
 	steps := []struct {
 		name string
 		run  func(t *testing.T)
 	}{
 		{"enroll", func(t *testing.T) { testEnroll(t, members[:rMin+1], eve) }},
-		{"publish", func(t *testing.T) { published = testPublish(t, eve, mallory, members) }},
-		{"discard", func(t *testing.T) { discarded = testDiscard(t, eve, members) }},
-		{"retention", func(t *testing.T) { testRetention(t, eve, published, discarded) }},
+		{"length", func(t *testing.T) { testLength(t, eve) }},
+		{"publish", func(t *testing.T) { rounds[0] = testPublish(t, eve, mallory, members) }},
+		{"discard", func(t *testing.T) { rounds[1] = testDiscard(t, eve, members) }},
+		{"too few", func(t *testing.T) { rounds[2] = testTooFew(t, eve, members) }},
+		{"retention", func(t *testing.T) { testRetention(t, eve, rounds[:]...) }},
 		{"logs", testLogs},
 	}
 	for _, s := range steps {
@@ -97,18 +102,60 @@ func testEnroll(t *testing.T, members []*member, eve *evaluator) {
 	}
 }
 
-// testPublish runs a round in which three members submit four items, so it
-// reaches t = 3 and is published. A forged fifth item is counted while the round
-// is open (NFR4) and dropped when it closes. The Evaluator then verifies and
-// decrypts every item. It returns the round.
-func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member) protocol.RoundInfo {
-	info := eve.createRound(t)
-	if len(info.Ring) != rMin+1 {
-		t.Fatalf("the ring has %d members, want the %d enrolled", len(info.Ring), rMin+1)
+// testLength checks the bounds of a round's length: from 24 hours to 90 days.
+func testLength(t *testing.T, eve *evaluator) {
+	opens := time.Now().Add(10 * 24 * time.Hour)
+	_, ek := newRoundKey(t)
+	for _, tc := range []struct {
+		span time.Duration
+		code string
+	}{
+		{minSpan - time.Second, protocol.CodeRoundTooShort},
+		{90*24*time.Hour + time.Second, protocol.CodeRoundTooLong},
+	} {
+		req := protocol.CreateRoundRequest{OpensAt: opens, ClosesAt: opens.Add(tc.span), EvaluatorKey: ek}
+		status, raw := call(t, http.MethodPost, sys.url("round", roundsPath), eve.token, req, nil)
+		wantError(t, status, raw, http.StatusUnprocessableEntity, tc.code)
 	}
-	rid := roundID(t, info)
+	req := protocol.CreateRoundRequest{OpensAt: opens, ClosesAt: opens.Add(90 * 24 * time.Hour), EvaluatorKey: ek}
+	var info protocol.RoundInfo
+	if status, raw := call(t, http.MethodPost, sys.url("round", roundsPath), eve.token, req, &info); status != http.StatusCreated {
+		t.Fatalf("a round of 90 days: %d %s", status, raw)
+	}
+	// Nobody can cancel a round: only the superuser can make room for the next.
+	if _, err := sys.admin.Exec(context.Background(), "DELETE FROM rounds.rounds WHERE rid = $1", roundID(t, info)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// testPublish runs a round in which three members submit four items, so it
+// reaches t = 3 and is published. Its ring is whoever is enrolled when it opens,
+// and its t the one it was created with. A forged fifth item is counted while
+// the round is open (NFR4) and dropped when it closes. The Evaluator then
+// verifies and decrypts every item. It returns the round.
+func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member) protocol.RoundInfo {
+	created := eve.createRound(t)
+	rid := roundID(t, created)
+
+	// Between the creation and the opening, one Participant joins and one leaves.
+	joined, gone, late := members[rMin+1], members[5], members[rMin+2]
+	joined.enroll(t)
+	gone.leave(t)
 
 	// Until tally-worker opens the round, nothing can be submitted to it.
+	guess := created
+	for _, m := range members[:rMin+1] {
+		guess.Ring = append(guess.Ring, m.pk)
+	}
+	status, raw := call(t, http.MethodPost, feedbackURL(created), "", members[0].item(t, guess, "Too early."), nil)
+	wantError(t, status, raw, http.StatusConflict, protocol.CodeRoundNotOpen)
+	status, raw = call(t, http.MethodGet, sys.url("round", openPath), members[0].token, nil, nil)
+	wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
+
+	info := openRound(t, created, members[0].token)
+	if len(info.Ring) != rMin+1 || !inRing(info, joined) || inRing(info, gone) {
+		t.Fatalf("the ring has %d members, want the %d enrolled at the opening", len(info.Ring), rMin+1)
+	}
 	items := []struct {
 		m   *member
 		msg string
@@ -122,15 +169,12 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 	for i, it := range items {
 		reqs[i] = it.m.item(t, info, it.msg)
 	}
-	status, raw := call(t, http.MethodPost, feedbackURL(info), "", reqs[0], nil)
-	wantError(t, status, raw, http.StatusConflict, protocol.CodeRoundNotOpen)
-	status, raw = call(t, http.MethodGet, sys.url("round", openPath), members[0].token, nil, nil)
-	wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
 
-	// While the round is open nobody enrolls or leaves.
-	openRound(t, info, members[0].token)
+	// While the round is open nobody enrolls or leaves, and a new t is for later
+	// rounds only.
 	wantCount(t, info, "open", 0)
-	status, raw = call(t, http.MethodPost, sys.url("enrollment", enrollPath), members[rMin+1].token, nil, nil)
+	sys.services["round"].set(t, "T", "4")
+	status, raw = call(t, http.MethodPost, sys.url("enrollment", enrollPath), late.token, nil, nil)
 	wantError(t, status, raw, http.StatusConflict, protocol.CodeRoundIsOpen)
 	status, raw = call(t, http.MethodDelete, sys.url("enrollment", enrollPath), members[4].token, nil, nil)
 	wantError(t, status, raw, http.StatusConflict, protocol.CodeRoundIsOpen)
@@ -158,7 +202,7 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 		WHERE table_schema = 'submissions' AND (data_type LIKE 'time%' OR data_type IN ('date', 'interval'))`); n != 0 {
 		t.Errorf("the submissions schema has %d time columns", n)
 	}
-	checkPublicRound(t, info, eve, len(reqs)+1)
+	checkPublicRound(t, info, eve, len(reqs)+1, threshold)
 
 	result := closeRound(t, info, eve, "published")
 	if result.Threshold != threshold || len(result.Items) != len(items) {
@@ -205,28 +249,21 @@ func testPublish(t *testing.T, eve *evaluator, mallory string, members []*member
 	return info
 }
 
-// testDiscard runs a round in which two members submit three items: below
-// t = 3 signers, so tally-worker discards it and publishes nothing. Forged
-// items from a third member do not change that. It returns the round.
+// testDiscard runs a round created with t = 4, in which three members submit
+// four items: tally-worker discards it and publishes nothing. Neither a forged
+// item of a fourth member nor setting t back to 3 changes that. It returns the
+// round.
 func testDiscard(t *testing.T, eve *evaluator, members []*member) protocol.RoundInfo {
-	// No round is open now, so the last member can enroll, and another leave.
-	last, gone := members[rMin+1], members[5]
-	last.enroll(t)
-	gone.leave(t)
-	info := eve.createRound(t)
-	if len(info.Ring) != rMin+1 {
-		t.Fatalf("the ring has %d members, want the %d enrolled", len(info.Ring), rMin+1)
-	}
-	if slices.ContainsFunc(info.Ring, func(pk []byte) bool { return bytes.Equal(pk, gone.pk) }) {
-		t.Error("the ring still has the key of a Participant who left")
-	}
-	openRound(t, info, last.token)
+	created := eve.createRound(t) // round-service still has T=4
+	sys.services["round"].set(t, "T", strconv.Itoa(threshold))
+	info := openRound(t, created, members[3].token)
 	submit(t, info, members[3].item(t, info, "First thought."))
 	submit(t, info, members[3].item(t, info, "Second thought."))
-	submit(t, info, last.item(t, info, "Short and sweet."))
-	submit(t, info, forge(members[4].item(t, info, "Third signer?")))
+	submit(t, info, members[4].item(t, info, "Short and sweet."))
+	submit(t, info, members[rMin+1].item(t, info, "Third signer."))
 	submit(t, info, forge(members[6].item(t, info, "Fourth signer?")))
 	wantCount(t, info, "open", 5)
+	checkPublicRound(t, info, eve, 5, 4)
 
 	result := closeRound(t, info, eve, "discarded")
 	wantCount(t, info, "discarded", 0)
@@ -244,9 +281,39 @@ func testDiscard(t *testing.T, eve *evaluator, members []*member) protocol.Round
 	return info
 }
 
-// testRetention moves both rounds past retention_until and restarts the two
-// services that purge: round-service empties ring and pk_E, tally-worker
-// deletes the published items. Both purges run at start, then daily.
+// testTooFew creates a round while enough Participants are enrolled, then lets
+// all but nine leave: tally-worker discards the round instead of opening it.
+// The next round may take the same time. It returns the discarded round.
+func testTooFew(t *testing.T, eve *evaluator, members []*member) protocol.RoundInfo {
+	info := eve.createRound(t)
+	left := []*member{members[0], members[1]} // of rMin+1 enrolled
+	for _, m := range left {
+		m.leave(t)
+	}
+	sys.services["tally"].restart(t)
+	wantCount(t, info, "discarded", 0)
+	status, raw := call(t, http.MethodGet, sys.url("round", openPath), members[3].token, nil, nil)
+	wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
+	checkShredded(t, roundID(t, info))
+
+	// With nine enrolled no round can be created at all.
+	_, ek := newRoundKey(t)
+	now := time.Now()
+	req := protocol.CreateRoundRequest{OpensAt: now, ClosesAt: now.Add(roundSpan), EvaluatorKey: ek}
+	status, raw = call(t, http.MethodPost, sys.url("round", roundsPath), eve.token, req, nil)
+	wantError(t, status, raw, http.StatusUnprocessableEntity, protocol.CodeRingTooSmall)
+
+	for _, m := range left {
+		m.enroll(t)
+	}
+	next := openRound(t, eve.createRound(t), members[3].token)
+	closeRound(t, next, eve, "discarded")
+	return info
+}
+
+// testRetention moves every round past retention_until and restarts the two
+// services that purge: tally-worker deletes the published items, then
+// round-service the rounds (NFR2). Both purges run at start, then every hour.
 func testRetention(t *testing.T, eve *evaluator, rounds ...protocol.RoundInfo) {
 	for _, info := range rounds {
 		rid := roundID(t, info)
@@ -258,35 +325,42 @@ func testRetention(t *testing.T, eve *evaluator, rounds ...protocol.RoundInfo) {
 			t.Fatal(err)
 		}
 	}
+	// round-service deletes the discarded rounds, but not yet the published one,
+	// whose items are still there.
 	sys.services["round"].restart(t)
-	sys.services["tally"].restart(t)
-	eventually(t, "the purges", func() error {
-		if n := count(t, "SELECT count(*) FROM rounds.rounds WHERE octet_length(ring) > 0 OR octet_length(pk_e) > 0"); n != 0 {
-			return fmt.Errorf("%d rounds keep their ring or pk_E", n)
-		}
-		if n := count(t, "SELECT count(*) FROM submissions.published_feedback"); n != 0 {
-			return fmt.Errorf("%d published items remain", n)
+	eventually(t, "the purge of the discarded round", func() error {
+		if n := count(t, "SELECT count(*) FROM rounds.rounds WHERE rid = $1", roundID(t, rounds[1])); n != 0 {
+			return errors.New("it is still there")
 		}
 		return nil
 	})
-
-	// The round still answers, with its state and nothing else.
-	var result protocol.RoundResult
-	status, raw := call(t, http.MethodGet, resultURL(rounds[0]), eve.token, nil, &result)
-	if status != http.StatusOK {
-		t.Fatalf("result past retention: %d %s", status, raw)
+	if n := count(t, "SELECT count(*) FROM rounds.rounds WHERE rid = $1", roundID(t, rounds[0])); n != 1 {
+		t.Error("round-service deleted a round before its items")
 	}
-	if result.Round.State != "published" || len(result.Round.Ring) != 0 || len(result.Round.EvaluatorKey) != 0 || len(result.Items) != 0 {
-		t.Errorf("past retention the result still shows a ring, a key or items")
-	}
-	for _, info := range rounds {
-		eventually(t, "the public page forgets the round", func() error {
-			var public protocol.RoundInfo
-			if status, raw := call(t, http.MethodGet, publicURL(info, ""), "", nil, &public); status != http.StatusOK {
-				return fmt.Errorf("%d %s", status, raw)
+	for _, purge := range []struct{ service, table string }{
+		{"tally", "submissions.published_feedback"},
+		{"round", "rounds.rounds"},
+	} {
+		sys.services[purge.service].restart(t)
+		eventually(t, "the purge of "+purge.table, func() error {
+			ids := make([]uuid.UUID, len(rounds))
+			for i, info := range rounds {
+				ids[i] = roundID(t, info)
 			}
-			if n := len(publicRecords(t, info).Items); len(public.Ring) != 0 || len(public.EvaluatorKey) != 0 || n != 0 {
-				return fmt.Errorf("it shows %d keys and %d items", len(public.Ring), n)
+			if n := count(t, "SELECT count(*) FROM "+purge.table+" WHERE rid = ANY($1)", ids); n != 0 {
+				return fmt.Errorf("%d rows remain", n)
+			}
+			return nil
+		})
+	}
+
+	// Neither the Evaluator nor the public finds the rounds any more.
+	for _, info := range rounds {
+		status, raw := call(t, http.MethodGet, resultURL(info), eve.token, nil, nil)
+		wantError(t, status, raw, http.StatusNotFound, protocol.CodeNotFound)
+		eventually(t, "the public page forgets the round", func() error {
+			if status, raw := call(t, http.MethodGet, publicURL(info, ""), "", nil, nil); status != http.StatusNotFound {
+				return fmt.Errorf("%d %s", status, raw)
 			}
 			return nil
 		})
@@ -371,9 +445,9 @@ func wantCount(t *testing.T, info protocol.RoundInfo, state string, n int) {
 }
 
 // checkPublicRound checks what anyone sees of an open round (FR7): the
-// parameters and the roster of info, n encrypted records, and nothing that
-// names the Evaluator or a Participant.
-func checkPublicRound(t *testing.T, info protocol.RoundInfo, eve *evaluator, n int) {
+// parameters and the roster of info, its threshold, n encrypted records, and
+// nothing that names the Evaluator or a Participant.
+func checkPublicRound(t *testing.T, info protocol.RoundInfo, eve *evaluator, n, threshold int) {
 	t.Helper()
 	var got protocol.RoundInfo
 	status, raw := call(t, http.MethodGet, publicURL(info, ""), "", nil, &got)
@@ -388,7 +462,7 @@ func checkPublicRound(t *testing.T, info protocol.RoundInfo, eve *evaluator, n i
 	var list []protocol.PublicRound
 	status, rawList := call(t, http.MethodGet, sys.url("viewer", viewerPath), "", nil, &list)
 	i := slices.IndexFunc(list, func(r protocol.PublicRound) bool { return r.RoundID == info.RoundID })
-	if status != http.StatusOK || i < 0 || list[i].Count != n || list[i].RingSize != len(info.Ring) {
+	if status != http.StatusOK || i < 0 || list[i].Count != n || list[i].RingSize != len(info.Ring) || list[i].Threshold != threshold {
 		t.Errorf("the public list: %d %s", status, rawList)
 	}
 	if all := string(raw) + string(rawList); strings.Contains(all, eve.sub) || strings.Contains(all, "participant-") {
@@ -454,15 +528,22 @@ func (m *member) item(t *testing.T, info protocol.RoundInfo, msg string) protoco
 	return protocol.SubmitRequest{Envelope: c, Signature: sigma}
 }
 
-// createRound draws a new key pair, as the evaluator client does for each
-// round, and creates a round that opens now and lasts roundSpan.
-func (e *evaluator) createRound(t *testing.T) protocol.RoundInfo {
+// newRoundKey draws a round's key pair, as the evaluator client does, and
+// returns its key file and pk_E.
+func newRoundKey(t *testing.T) (seed, ek []byte) {
 	t.Helper()
 	dk, err := mlkem.GenerateKey1024()
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.seed, e.ek = keyfile.Encode(dk), dk.EncapsulationKey().Bytes()
+	return keyfile.Encode(dk), dk.EncapsulationKey().Bytes()
+}
+
+// createRound creates a round with a new key pair that opens now and lasts
+// roundSpan. It has no ring until tally-worker opens it.
+func (e *evaluator) createRound(t *testing.T) protocol.RoundInfo {
+	t.Helper()
+	e.seed, e.ek = newRoundKey(t)
 	now := time.Now()
 	req := protocol.CreateRoundRequest{OpensAt: now, ClosesAt: now.Add(roundSpan), EvaluatorKey: e.ek}
 	var info protocol.RoundInfo
@@ -470,8 +551,8 @@ func (e *evaluator) createRound(t *testing.T) protocol.RoundInfo {
 		t.Fatalf("create round: %d %s", status, raw)
 	}
 	hash := protocol.PKEHash(e.ek)
-	if info.State != "scheduled" || !bytes.Equal(info.EvaluatorKey, e.ek) || !bytes.Equal(info.EvaluatorKeyHash, hash[:]) {
-		t.Fatalf("the new round is %s, or shows another key", info.State)
+	if info.State != "scheduled" || !bytes.Equal(info.EvaluatorKey, e.ek) || !bytes.Equal(info.EvaluatorKeyHash, hash[:]) || len(info.Ring) != 0 {
+		t.Fatalf("the new round is %s with %d ring members, or shows another key", info.State, len(info.Ring))
 	}
 	return info
 }
@@ -513,13 +594,18 @@ func (e *evaluator) open(t *testing.T, round protocol.RoundInfo, ring lrs.Ring, 
 	return string(msg), tag
 }
 
-// openRound restarts tally-worker, which opens the due round at once, and
-// waits until round-service shows it open.
-func openRound(t *testing.T, info protocol.RoundInfo, token string) {
+// inRing reports whether m's key is in the round's ring.
+func inRing(info protocol.RoundInfo, m *member) bool {
+	return slices.ContainsFunc(info.Ring, func(pk []byte) bool { return bytes.Equal(pk, m.pk) })
+}
+
+// openRound restarts tally-worker, which opens the due round at once, waits
+// until round-service shows it open, and returns it with its ring.
+func openRound(t *testing.T, info protocol.RoundInfo, token string) protocol.RoundInfo {
 	t.Helper()
 	sys.services["tally"].restart(t)
+	var open protocol.RoundInfo
 	eventually(t, "the round opens", func() error {
-		var open protocol.RoundInfo
 		status, raw := call(t, http.MethodGet, sys.url("round", openPath), token, nil, &open)
 		if status != http.StatusOK {
 			return fmt.Errorf("%d %s", status, raw)
@@ -529,17 +615,23 @@ func openRound(t *testing.T, info protocol.RoundInfo, token string) {
 		}
 		return nil
 	})
+	return open
 }
 
 // closeRound ends the round now instead of a day from now: as the postgres
 // superuser it moves closes_at to the database clock, which only the test
-// may do. Then it restarts tally-worker, which closes the round at once, and
-// returns the result once the round reaches state.
+// may do. Until tally-worker closes the round, it shows as closing. The test
+// starts it again, which closes the round at once, and returns the result once
+// the round reaches state.
 func closeRound(t *testing.T, info protocol.RoundInfo, e *evaluator, state string) protocol.RoundResult {
 	t.Helper()
+	sys.services["tally"].halt()
 	if _, err := sys.admin.Exec(context.Background(),
 		"UPDATE rounds.rounds SET closes_at = now() WHERE rid = $1", roundID(t, info)); err != nil {
 		t.Fatal(err)
+	}
+	if status, raw := call(t, http.MethodGet, resultURL(info), e.token, nil, nil); status != http.StatusOK || !strings.Contains(string(raw), `"state":"closing"`) {
+		t.Errorf("past closes_at the round is not closing: %d %s", status, raw)
 	}
 	sys.services["tally"].restart(t)
 	var result protocol.RoundResult

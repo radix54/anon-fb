@@ -5,15 +5,8 @@ x-db-env: &db-env
   DB_NAME: apocm
   DB_PASSWORD_FILE: /run/secrets/db_password
 
-# The anonymity threshold t: one value for every round (D23). round and tally
-# must agree, so both read this anchor. At least 3.
-x-threshold: &threshold "3"
-
-# The largest submit body in bytes, one value for Caddy's max_size, the
-# submission service's limit and round's R_MAX check. A submission over a ring
-# of n members is 19 + 4*ceil(3683/3) + 4*ceil(32(n+2)/3) bytes: 64000 fits
-# rings of up to 1382 members. To raise R_MAX (round, below), raise this to at
-# least the size at the new R_MAX first; round refuses to start otherwise.
+# The largest submit body in bytes, one value for Caddy, the submission service
+# and round's R_MAX check. README, "Settings", says how to choose it.
 x-submit-max-bytes: &submit-max-bytes "64000"
 
 x-oidc-env: &oidc-env
@@ -88,7 +81,7 @@ services:
   keycloak-init:
     build: ./anon-fb-keycloak
     # Runs once: gives master and apocm Ed25519 keys only, deletes any other
-    # signing key provider, and fails if a realm still has one (D21).
+    # signing key provider, and fails if a realm still has one.
     entrypoint: ["/opt/keycloak/bin/keycloak-init.sh"]
     environment:
       KC_URL: http://keycloak:8080
@@ -156,6 +149,7 @@ services:
     restart: "no"
 
   enrollment:
+    image: anon-fb-enrollment
     build:
       context: ./anon-fb-enrollment
       secrets: [go_modules_token]
@@ -173,6 +167,23 @@ services:
     networks: [app, db]
     restart: unless-stopped
 
+  # The command that adds and removes people (README, "Employees"). `docker
+  # compose up` does not start it. It comes in enrollment's image, but does not
+  # get k_S.
+  employees:
+    image: anon-fb-enrollment
+    pull_policy: never
+    profiles: [employees]
+    entrypoint: ["/anon-fb-employees"]
+    environment:
+      <<: *db-env
+      DB_USER: enroll_svc
+    secrets:
+      - kc_admin
+      - source: enroll_db
+        target: db_password
+    networks: [app, db]
+
   round:
     build:
       context: ./anon-fb-round
@@ -180,13 +191,12 @@ services:
     environment:
       <<: [*db-env, *oidc-env]
       DB_USER: round_svc
-      # Each may be made stricter than the spec (D16), never weaker: round
-      # refuses to start with R_MIN < 10 or < T, R_MAX < R_MIN or > 5000, or
-      # MIN_ROUND_SPAN < 24h.
+      # The rules of new rounds: each round keeps those it was created with.
+      # They can only be made stricter than the defaults (README, "Settings").
+      T: "3"
       R_MIN: "10"
       R_MAX: "1000"
       SUBMIT_MAX_BYTES: *submit-max-bytes
-      T: *threshold
       MIN_ROUND_SPAN: 24h
     secrets:
       - source: round_db
@@ -224,9 +234,8 @@ services:
       <<: *db-env
       DB_USER: tally_svc
       K_M_FILE: /run/secrets/k_m
-      # At most 90 (D16): short retention limits what a compromise can link.
+      # At most 90: short retention limits what a compromise can link.
       RETENTION_DAYS: "90"
-      T: *threshold
     secrets:
       - k_m
       - source: tally_db

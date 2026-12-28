@@ -19,7 +19,7 @@ done
 
 # The public database's TLS key and self-signed certificate. A visitor gets the
 # certificate from the viewer page and checks the server with it. The names are
-# the published one and the one inside Compose. ECDSA P-256: no RSA (D21).
+# the published one and the one inside Compose. ECDSA P-256: no RSA.
 if [ ! -f secrets/db_tls_key ] || [ ! -f secrets/db_tls_crt ]; then
   rm -f secrets/db_tls_key secrets/db_tls_crt
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \

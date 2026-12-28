@@ -4,23 +4,20 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"crypto/mlkem"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
-	"html"
 	"net/http"
-	"net/http/cookiejar"
-	"net/url"
-	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
 	protocol "github.com/radix54/anon-fb-protocol"
+	"github.com/radix54/anon-fb/integration/accounts"
 	"github.com/radix54/crypto-envelope/kem"
 	"github.com/radix54/crypto-envelope/keyfile"
 	"github.com/radix54/crypto-envelope/pad"
@@ -28,12 +25,23 @@ import (
 	"github.com/radix54/crypto-lrs/lsag"
 )
 
-// devPassword is the password of every development user in
-// anon-fb-keycloak/realm/apocm-realm.json.
-const devPassword = "dev-only-change-me" //nolint:gosec // published in the realm file, for development users only
+// The people of the tests. The employees command adds them before the first test
+// and removes them after the last.
+const (
+	peoplePrefix  = "e2e-"
+	participants  = 12
+	newcomer      = "e2e-participant-new" // has not signed in yet
+	evaluatorName = "e2e-evaluator"
+)
 
-// participants is how many development Participants the realm has.
-const participants = 12
+// participantName is the username of Participant i, counted from 1.
+func participantName(i int) string { return fmt.Sprintf("e2e-participant-%02d", i) }
+
+// password is everybody's password after the first sign-in.
+var password = rand.Text()
+
+// newcomerPassword is the newcomer's first password.
+var newcomerPassword string
 
 // The routes of api/openapi.yaml that take no round ID.
 const (
@@ -46,12 +54,6 @@ const (
 // roundSpan is how long a test round is created to last: just above the
 // stack's MIN_ROUND_SPAN of 24 hours. closeRound ends it early.
 const roundSpan = 24*time.Hour + 5*time.Minute
-
-// tokens is what Keycloak returns at the end of a login.
-type tokens struct {
-	Access string `json:"access_token"`
-	ID     string `json:"id_token"`
-}
 
 // member is an enrolled Participant: a user, a token and the LSAG key pair
 // that enrollment-service handed out.
@@ -72,94 +74,59 @@ type evaluator struct {
 // that needs them. The tests run one at a time.
 var members []*member
 
-// login signs user in as the client clientID of site does: the authorization
-// code flow with PKCE (S256) through Caddy, then the token request with the
-// site's Origin, which Keycloak must allow (CORS).
-func login(t *testing.T, clientID, site, user string) tokens {
-	t.Helper()
-	jar, err := cookiejar.New(nil)
+// addPeople creates the accounts and signs everybody in once, except the
+// newcomer, which sets their passwords.
+func addPeople() error {
+	if err := removePeople(); err != nil { // left by a run that was stopped
+		return err
+	}
+	names := []string{newcomer}
+	for i := range participants {
+		names = append(names, participantName(i+1))
+	}
+	first, err := stack.Add("participant", names...)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	c := newClient(nil)
-	c.Jar = jar
-	oidc := authSite + "/realms/apocm/protocol/openid-connect"
-	verifier := rand.Text() + rand.Text()
-	challenge := sha256.Sum256([]byte(verifier))
-	state := rand.Text()
-	q := url.Values{
-		"client_id":             {clientID},
-		"redirect_uri":          {site + "/"},
-		"response_type":         {"code"},
-		"scope":                 {"openid"},
-		"state":                 {state},
-		"code_challenge":        {base64.RawURLEncoding.EncodeToString(challenge[:])},
-		"code_challenge_method": {"S256"},
+	newcomerPassword = first[newcomer]
+	for _, name := range names[1:] {
+		if _, err := accounts.Login(context.Background(), stack.client, accounts.ParticipantApp, name, first[name], password); err != nil {
+			return err
+		}
 	}
-	resp := send(t, c, http.MethodGet, oidc+"/auth?"+q.Encode(), "", nil)
-	page := readBody(t, resp)
-	m := regexp.MustCompile(`action="([^"]+)"`).FindSubmatch(page)
-	if resp.StatusCode != http.StatusOK || m == nil {
-		t.Fatalf("login page of %s: %d", user, resp.StatusCode)
+	if first, err = stack.Add("evaluator", evaluatorName); err != nil {
+		return err
 	}
-	form := url.Values{"username": {user}, "password": {devPassword}}
-	resp = post(t, c, html.UnescapeString(string(m[1])), form, "")
-	readBody(t, resp)
-	back, err := url.Parse(resp.Header.Get("Location"))
-	if resp.StatusCode != http.StatusFound || err != nil || !strings.HasPrefix(back.String(), site+"/") {
-		t.Fatalf("login of %s: %d, sent to %q", user, resp.StatusCode, resp.Header.Get("Location"))
+	_, err = accounts.Login(context.Background(), stack.client, accounts.EvaluatorApp, evaluatorName, first[evaluatorName], password)
+	return err
+}
+
+// removePeople removes the accounts of the tests that exist.
+func removePeople() error {
+	names, err := stack.Employees("list")
+	if err != nil {
+		return err
 	}
-	if back.Query().Get("state") != state {
-		t.Fatalf("login of %s: the state does not match", user)
+	names = slices.DeleteFunc(names, func(name string) bool { return !strings.HasPrefix(name, peoplePrefix) })
+	if len(names) == 0 {
+		return nil
 	}
-	form = url.Values{
-		"grant_type":    {"authorization_code"},
-		"client_id":     {clientID},
-		"code":          {back.Query().Get("code")},
-		"redirect_uri":  {site + "/"},
-		"code_verifier": {verifier},
-	}
-	resp = post(t, c, oidc+"/token", form, site)
-	raw := readBody(t, resp)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("token of %s: %d %s", user, resp.StatusCode, raw)
-	}
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != site {
-		t.Errorf("token endpoint allows origin %q, want %q", got, site)
-	}
-	var tok tokens
-	if err := json.Unmarshal(raw, &tok); err != nil {
+	_, err = stack.Employees(append([]string{"remove"}, names...)...)
+	return err
+}
+
+// login signs user in to app.
+func login(t *testing.T, app accounts.App, user string) accounts.Tokens {
+	t.Helper()
+	tok, err := accounts.Login(t.Context(), stack.client, app, user, password, "")
+	if err != nil {
 		t.Fatal(err)
 	}
 	return tok
 }
 
-// post sends a form, with an Origin header if origin is not empty.
-func post(t *testing.T, c *http.Client, target string, form url.Values, origin string) *http.Response {
-	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader(form.Encode()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", userAgent)
-	if origin != "" {
-		req.Header.Set("Origin", origin)
-	}
-	resp, err := c.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resp
-}
-
-// participantName is the realm user name of Participant i, counted from 1.
-func participantName(i int) string {
-	return fmt.Sprintf("participant%02d", i)
-}
-
-// enrolled logs in all the realm's Participants, enrolls those not enrolled
-// yet and fetches every key pair, the first time a test needs them.
+// enrolled signs in all Participants but the newcomer, enrolls those not
+// enrolled yet and fetches every key pair, the first time a test needs them.
 func enrolled(t *testing.T) []*member {
 	t.Helper()
 	if members != nil {
@@ -168,7 +135,7 @@ func enrolled(t *testing.T) []*member {
 	all := make([]*member, participants)
 	for i := range all {
 		m := &member{user: participantName(i + 1)}
-		m.token = login(t, "apocm-participant", participantSite, m.user).Access
+		m.token = login(t, accounts.ParticipantApp, m.user).Access
 		status, raw := call(t, http.MethodPost, participantSite+enrollPath, m.token, nil, nil)
 		if status != http.StatusCreated && !isError(raw, protocol.CodeEnrolled) {
 			t.Fatalf("enroll %s: %d %s", m.user, status, raw)
@@ -184,10 +151,10 @@ func enrolled(t *testing.T) []*member {
 	return members
 }
 
-// newEvaluator logs in the realm's Evaluator.
+// newEvaluator signs in the Evaluator.
 func newEvaluator(t *testing.T) *evaluator {
 	t.Helper()
-	return &evaluator{token: login(t, "apocm-evaluator", evaluatorSite, "evaluator01").Access}
+	return &evaluator{token: login(t, accounts.EvaluatorApp, evaluatorName).Access}
 }
 
 // createRound draws a new key pair, as the evaluator client does for each
@@ -206,8 +173,8 @@ func (e *evaluator) createRound(t *testing.T) protocol.RoundInfo {
 		t.Fatalf("create round: %d %s", status, raw)
 	}
 	endOnCleanup(t, info.RoundID)
-	if info.State != "scheduled" || !bytes.Equal(info.EvaluatorKey, e.ek) {
-		t.Fatalf("the new round is %s, or shows another key", info.State)
+	if info.State != "scheduled" || !bytes.Equal(info.EvaluatorKey, e.ek) || len(info.Ring) != 0 {
+		t.Fatalf("the new round is %s with %d ring members, or shows another key", info.State, len(info.Ring))
 	}
 	return info
 }
@@ -242,6 +209,17 @@ func sealed(t *testing.T, info protocol.RoundInfo, msg string) []byte {
 		t.Fatal(err)
 	}
 	return c
+}
+
+// outsiderItem builds an item of somebody who is not in the round's ring but
+// signs over a ring of the same size where they take a member's place.
+func outsiderItem(t *testing.T, info protocol.RoundInfo, pk, sk []byte) protocol.SubmitRequest {
+	t.Helper()
+	ring, err := lrs.NewRing(append(slices.Clone(info.Ring[1:]), pk), lsag.PublicKeySize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signWith(t, info, sealed(t, info, "Not a member."), ring, pk, sk)
 }
 
 // signWith signs c over ring in the round's link scope with the key pair

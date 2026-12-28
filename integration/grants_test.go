@@ -28,15 +28,18 @@ func TestGrants(t *testing.T) {
 		role, sql string
 		allowed   bool
 	}{
-		// enrollment-service: its own keys, and only whether a round is open (D5).
+		// enrollment-service: its own tables, and only whether a round is open.
 		{"enroll_svc", "SELECT 1 FROM enrollment.participant_keys WHERE false", true},
+		{"enroll_svc", "INSERT INTO enrollment.removed (sub) SELECT NULL WHERE false", true},
 		{"enroll_svc", "SELECT 1 FROM rounds.open_round WHERE false", true},
 		{"enroll_svc", "SELECT 1 FROM rounds.rounds WHERE false", false},
 		{"enroll_svc", "SELECT 1 FROM submissions.published_feedback WHERE false", false},
 
-		// round-service: public keys, never the wrapped secrets; published items only.
+		// round-service: public keys, never a user id or a wrapped secret;
+		// published items only.
 		{"round_svc", "SELECT 1 FROM enrollment.public_keys WHERE false", true},
 		{"round_svc", "SELECT 1 FROM enrollment.participant_keys WHERE false", false},
+		{"round_svc", "SELECT 1 FROM enrollment.removed WHERE false", false},
 		{"round_svc", "SELECT 1 FROM submissions.published_feedback WHERE false", true},
 		{"round_svc", "INSERT INTO submissions.published_feedback (rid) SELECT NULL::uuid WHERE false", false},
 		{"round_svc", "SELECT 1 FROM submissions.staging WHERE false", false},
@@ -55,12 +58,16 @@ func TestGrants(t *testing.T) {
 		{"submit_svc", "SELECT 1 FROM enrollment.public_keys WHERE false", false},
 		{"submit_svc", "CREATE TABLE public.probe (a int)", false},
 
-		// tally-worker: owns submissions, moves a round's state and retention only.
+		// tally-worker: owns submissions, reads the public keys, and changes only
+		// a round's ring, state and retention.
 		{"tally_svc", "DELETE FROM submissions.staging WHERE false", true},
-		{"tally_svc", "UPDATE rounds.rounds SET state = state, retention_until = retention_until WHERE false", true},
-		{"tally_svc", "UPDATE rounds.rounds SET ring = ring WHERE false", false},
+		{"tally_svc", "UPDATE rounds.rounds SET ring = ring, state = state, retention_until = retention_until WHERE false", true},
+		{"tally_svc", "UPDATE rounds.rounds SET t = t WHERE false", false},
+		{"tally_svc", "UPDATE rounds.rounds SET pk_e = pk_e WHERE false", false},
 		{"tally_svc", "DELETE FROM rounds.rounds WHERE false", false},
-		{"tally_svc", "SELECT 1 FROM enrollment.public_keys WHERE false", false},
+		{"tally_svc", "SELECT 1 FROM enrollment.public_keys WHERE false", true},
+		{"tally_svc", "SELECT 1 FROM enrollment.participant_keys WHERE false", false},
+		{"tally_svc", "SELECT 1 FROM enrollment.removed WHERE false", false},
 
 		// viewer: the public views and tables (FR7), to read only. Not the
 		// Evaluator of a round, a user id or a key, wrapped or not.
@@ -103,6 +110,12 @@ func TestGrants(t *testing.T) {
 		case !c.allowed && !denied(err):
 			t.Errorf("%s: %s: got %v, want a refusal", c.role, c.sql, err)
 		}
+	}
+	// The one view that two other services may read says nothing about whose key
+	// is whose.
+	if n := count(t, `SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = 'enrollment' AND table_name = 'public_keys' AND column_name <> 'pk'`); n != 0 {
+		t.Errorf("enrollment.public_keys shows %d columns besides pk", n)
 	}
 }
 

@@ -1,6 +1,6 @@
 ## What changes
 
-<!-- One or two sentences. Link the spec section or decision (D1-D20) it implements. -->
+<!-- One or two sentences. Name the requirement it implements (FR, NFR, SR). -->
 
 ## Crypto checklist
 

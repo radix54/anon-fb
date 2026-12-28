@@ -16,6 +16,7 @@ secrets/*
 !secrets/.gitkeep
 *.key
 *.pem
+*.crt
 .env
 
 # Editors and OS

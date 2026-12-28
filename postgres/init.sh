@@ -49,11 +49,11 @@ CREATE SCHEMA IF NOT EXISTS rounds AUTHORIZATION round_svc;
 CREATE SCHEMA IF NOT EXISTS submissions AUTHORIZATION tally_svc;
 
 -- Cross-schema access; table grants come from each service's migrations.
-GRANT USAGE ON SCHEMA enrollment TO round_svc;                             -- public_keys view only
-GRANT USAGE ON SCHEMA rounds TO submit_svc, tally_svc, enroll_svc, viewer; -- enroll_svc: open_round view only (D5)
+GRANT USAGE ON SCHEMA enrollment TO round_svc, tally_svc;                  -- public_keys view only
+GRANT USAGE ON SCHEMA rounds TO submit_svc, tally_svc, enroll_svc, viewer; -- enroll_svc: open_round view only
 GRANT USAGE ON SCHEMA submissions TO submit_svc, round_svc, viewer;
--- Deliberately absent: enroll_svc on submissions; submit_svc, tally_svc and
--- viewer on enrollment.
+-- Deliberately absent: enroll_svc on submissions; submit_svc and viewer on
+-- enrollment.
 
 -- PostgreSQL shows a session's address and SQL to every session of the same
 -- role, and lets it end them. All visitors share viewer, so one could learn the

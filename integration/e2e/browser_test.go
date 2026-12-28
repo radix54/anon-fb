@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,19 +28,37 @@ import (
 // TestBrowser runs one round through the real pages in headless Chromium:
 // the Evaluator creates it and saves its key file, three Participants send
 // feedback from their own browsers, and after the close the Evaluator reads
-// the result with the key file. A visitor who never signs in sees the count
+// the result with the key file. Before that, somebody new signs in for the first
+// time, sets a password and enrolls. A visitor who never signs in sees the count
 // rise with each item (NFR4) and, after the close, the receipts (FR7). Then a
 // Participant leaves and enrolls again. The submissions must go out with no
 // token and no cookie (SR1), and no page may log an error, such as a blocked
 // resource under the Content Security Policy.
+//
+// Two failures are staged in the page itself: the server fails to take an item,
+// which must then wait there to be sent again, and an access token expires,
+// which the page must renew.
 //
 // CHROMIUM, if set, is the browser to run; otherwise chromedp looks for one.
 func TestBrowser(t *testing.T) {
 	enrolled(t) // the ring needs R_MIN enrolled Participants
 	b := newBrowsers(t)
 
+	// The newcomer's first sign-in.
+	n := b.start(t)
+	b.signIn(n, t, participantSite, newcomer, newcomerPassword)
+	b.do(n, t,
+		chromedp.WaitVisible(css("#password-new")),
+		chromedp.SendKeys(css("#password-new"), password),
+		chromedp.SendKeys(css("#password-confirm"), password),
+		chromedp.Click(css("[type=submit]")),
+		chromedp.WaitVisible(css("#enroll")),
+		chromedp.Click(css("#enroll-button")),
+		chromedp.WaitVisible(css("#leave")),
+	)
+
 	// The Evaluator creates the round and saves its key file.
-	eve := b.open(t, evaluatorSite, "evaluator01")
+	eve := b.open(t, evaluatorSite, evaluatorName)
 	keyDir := t.TempDir()
 	if _, err := chromedp.CallBrowser(eve, browser.SetDownloadBehavior, browser.SetDownloadBehaviorParams{
 		Behavior: browser.SetDownloadBehaviorBehaviorAllow, DownloadPath: keyDir,
@@ -88,11 +107,18 @@ func TestBrowser(t *testing.T) {
 		if shown := b.text(p, t, "#fingerprint"); shown != fingerprint {
 			t.Errorf("%s sees fingerprint %q, the Evaluator %q", user, shown, fingerprint)
 		}
-		b.do(p, t,
-			chromedp.SendKeys(css("#message"), messages[i]),
-			chromedp.Click(css("#send")),
-			chromedp.WaitVisible(css("#sent")),
-		)
+		b.do(p, t, chromedp.SendKeys(css("#message"), messages[i]))
+		if i == 0 {
+			b.eval(p, t, failOnce("/api/submit/", http.StatusBadGateway))
+			b.do(p, t,
+				chromedp.Click(css("#send")),
+				chromedp.WaitVisible(css("#retry")),
+				chromedp.Click(css("#retry-button")),
+			)
+		} else {
+			b.do(p, t, chromedp.Click(css("#send")))
+		}
+		b.do(p, t, chromedp.WaitVisible(css("#sent")))
 		receipts[i] = b.text(p, t, "#receipt")
 		b.live(visitor, t, strconv.Itoa(i+1), 2*time.Second)
 		if receipts[i] == "" || b.eval(p, t, `!document.getElementById("receipt-warning").hidden`) {
@@ -145,17 +171,36 @@ func TestBrowser(t *testing.T) {
 		}
 	}
 
-	// Between rounds a Participant may leave, after confirming, and come back.
+	// Between rounds a Participant may leave, after confirming, and come back,
+	// even if their access token expired meanwhile.
 	p := b.open(t, participantSite, participantName(participants))
 	members = nil // this one is about to get a new key
 	b.do(p, t, chromedp.WaitVisible(css("#leave")))
 	b.eval(p, t, `(() => { window.confirm = () => (window.asked = true); return true; })()`)
+	b.eval(p, t, failOnce(enrollPath, http.StatusUnauthorized))
 	b.do(p, t, chromedp.Click(css("#leave-button")), chromedp.WaitVisible(css("#enroll")))
+	if !b.eval(p, t, `performance.getEntriesByType("resource").filter((e) => e.name.endsWith("/token")).length === 2`) {
+		t.Error("the page did not renew its access token once")
+	}
 	if !b.eval(p, t, `window.asked === true`) {
 		t.Error("the page deleted a key without asking")
 	}
 	b.do(p, t, chromedp.Click(css("#enroll-button")), chromedp.WaitVisible(css("#leave")))
 	b.check(t, len(messages))
+}
+
+// failOnce is JavaScript that makes the page's next request to path fail with
+// status, without sending it.
+func failOnce(path string, status int) string {
+	return fmt.Sprintf(`(() => {
+		const real = window.fetch;
+		window.fetch = (url, init) => {
+			if (!String(url).includes(%q)) return real(url, init);
+			window.fetch = real;
+			return Promise.resolve(new Response("", { status: %d }));
+		};
+		return true;
+	})()`, path, status)
 }
 
 // watch opens the public page, which shows the open round, or else the newest,
@@ -240,17 +285,23 @@ func (b *browsers) start(t *testing.T) context.Context {
 func (b *browsers) open(t *testing.T, site, user string) context.Context {
 	t.Helper()
 	ctx := b.start(t)
+	b.signIn(ctx, t, site, user, password)
+	b.do(ctx, t, chromedp.WaitVisible(css("#sign-out")))
+	return ctx
+}
+
+// signIn opens site and sends user's password on Keycloak's login page.
+func (b *browsers) signIn(ctx context.Context, t *testing.T, site, user, password string) {
+	t.Helper()
 	navigate(ctx, t, site+"/")
 	b.do(ctx, t,
 		chromedp.WaitVisible(css("#sign-in")),
 		chromedp.Click(css("#sign-in")),
 		chromedp.WaitVisible(css("#username")),
 		chromedp.SendKeys(css("#username"), user),
-		chromedp.SendKeys(css("#password"), devPassword),
+		chromedp.SendKeys(css("#password"), password),
 		chromedp.Click(css("#kc-login")),
-		chromedp.WaitVisible(css("#sign-out")),
 	)
-	return ctx
 }
 
 // navigate loads url. Chromium aborts a load when the host's network
@@ -368,12 +419,12 @@ func (b *browsers) listen(ev any) {
 	}
 }
 
-// expected404 reports whether Chromium logged one of the only two errors a
-// page may cause, both a 404: its own guess at an icon, which no page
-// declares, and the open round while there is none.
+// expected404 reports whether Chromium logged one of the only errors a page may
+// cause, all of them a 404: its own guess at an icon, which no page declares,
+// the open round while there is none, and the key of somebody not enrolled.
 func expected404(e *cdplog.Entry) bool {
 	return strings.Contains(e.Text, "status of 404") &&
-		(strings.HasSuffix(e.URL, "/favicon.ico") || e.URL == participantSite+openPath)
+		(strings.HasSuffix(e.URL, "/favicon.ico") || e.URL == participantSite+openPath || e.URL == participantSite+keyPath)
 }
 
 // check fails the test if a page logged an error, or if the submissions
@@ -408,7 +459,7 @@ func leafKeyHashes(t *testing.T) []string {
 	t.Helper()
 	var hashes []string
 	for _, site := range sites {
-		dialer := &tls.Dialer{Config: &tls.Config{RootCAs: stack.roots, ServerName: strings.TrimPrefix(site, "https://")}}
+		dialer := &tls.Dialer{Config: &tls.Config{RootCAs: stack.Roots, ServerName: strings.TrimPrefix(site, "https://")}}
 		conn, err := dialer.DialContext(t.Context(), "tcp", "127.0.0.1:443")
 		if err != nil {
 			t.Fatal(err)

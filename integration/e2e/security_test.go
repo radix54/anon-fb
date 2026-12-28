@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/radix54/anon-fb/integration/accounts"
 )
 
 // sites are the names Caddy serves.
@@ -54,8 +56,8 @@ func TestTransport(t *testing.T) {
 // the API audience and the realm role, and any token that is not a valid
 // Keycloak access token for the right role is refused.
 func TestTokens(t *testing.T) {
-	part := login(t, "apocm-participant", participantSite, participantName(1))
-	eve := login(t, "apocm-evaluator", evaluatorSite, "evaluator01")
+	part := login(t, accounts.ParticipantApp, participantName(1))
+	eve := login(t, accounts.EvaluatorApp, evaluatorName)
 	for name, tok := range map[string]string{"participant": part.Access, "evaluator": eve.Access} {
 		header, claims := decodeJWT(t, tok)
 		if header["alg"] != "EdDSA" {

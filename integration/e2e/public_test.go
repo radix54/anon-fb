@@ -56,7 +56,7 @@ func TestPublicDatabase(t *testing.T) {
 		"SELECT * FROM rounds.rounds":                                         {insufficientPrivilege}, // who created a round
 		"SELECT * FROM submissions.round_keys":                                {insufficientPrivilege},
 		"SELECT * FROM enrollment.participant_keys":                           {insufficientPrivilege},
-		"SELECT * FROM enrollment.public_keys":                                {insufficientPrivilege}, // whose key is whose
+		"SELECT * FROM enrollment.public_keys":                                {insufficientPrivilege},
 		"SELECT * FROM pg_stat_activity":                                      {insufficientPrivilege}, // the other visitors
 		"SELECT pg_terminate_backend(0)":                                      {insufficientPrivilege},
 	} {
@@ -72,7 +72,7 @@ func TestPublicDatabase(t *testing.T) {
 		"postgres": "pg_admin", "replicator": "replica_db", "enroll_svc": "enroll_db", "round_svc": "round_db",
 		"submit_svc": "submit_db", "tally_svc": "tally_db", "keycloak": "kc_db",
 	} {
-		password, err := os.ReadFile(filepath.Join(stack.root, "secrets", secret)) //nolint:gosec // the stack's own secrets
+		password, err := os.ReadFile(filepath.Join(stack.Dir, "secrets", secret)) //nolint:gosec // the stack's own secrets
 		if err != nil {
 			t.Fatal(err)
 		}

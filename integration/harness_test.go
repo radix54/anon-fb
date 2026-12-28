@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,9 +33,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// The settings every service gets: the spec's defaults (D16), which are also
-// the floors the services accept. Rounds still end in seconds: the tests
-// move a round's closes_at in the database instead of waiting a day.
+// The settings every service gets: the defaults, which are also the floors the
+// services accept. Rounds still end in seconds: the tests move a round's
+// closes_at in the database instead of waiting a day.
 const (
 	issuerName     = "https://issuer.invalid/realms/apocm"
 	audience       = "apocm-api"
@@ -428,7 +429,7 @@ func (s *system) addService(name string) error {
 	case "submission":
 		env = append(env, "K_M_FILE="+s.secrets["k_m"], fmt.Sprintf("SUBMIT_MAX_BYTES=%d", submitMaxBytes))
 	case "tally":
-		env = append(env, "K_M_FILE="+s.secrets["k_m"], "RETENTION_DAYS=90", fmt.Sprintf("T=%d", threshold))
+		env = append(env, "K_M_FILE="+s.secrets["k_m"], "RETENTION_DAYS=90")
 	}
 	svc.env = env
 	s.services[name] = svc
@@ -515,6 +516,15 @@ func (svc *service) restart(t *testing.T) {
 	if err := svc.start(); err != nil {
 		t.Fatalf("restart %s: %v", svc.name, err)
 	}
+}
+
+// set changes one setting of the service and restarts it.
+func (svc *service) set(t *testing.T, key, value string) {
+	t.Helper()
+	svc.env = append(slices.DeleteFunc(svc.env, func(kv string) bool {
+		return strings.HasPrefix(kv, key+"=")
+	}), key+"="+value)
+	svc.restart(t)
 }
 
 // syncBuffer is a bytes.Buffer that a process's two output streams can

@@ -20,10 +20,10 @@ func TestServicesRefuseWeakSettings(t *testing.T) {
 		{"round", "R_MIN", "9"},
 		{"round", "T", "2"},
 		{"round", "MIN_ROUND_SPAN", "1h"},
+		{"round", "MIN_ROUND_SPAN", "2161h"}, // over 90 days, the longest round
 		{"round", "R_MAX", "5001"},
 		{"round", "R_MAX", "1383"}, // does not fit SUBMIT_MAX_BYTES=64000
 		{"submission", "SUBMIT_MAX_BYTES", "5442"},
-		{"tally", "T", "2"},
 		{"tally", "RETENTION_DAYS", "91"},
 	} {
 		t.Run(tc.service+" "+tc.key+"="+tc.value, func(t *testing.T) {

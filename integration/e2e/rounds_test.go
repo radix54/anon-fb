@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	protocol "github.com/radix54/anon-fb-protocol"
+	"github.com/radix54/anon-fb/integration/accounts"
 	"github.com/radix54/crypto-envelope/keyfile"
 	lrs "github.com/radix54/crypto-lrs"
 	"github.com/radix54/crypto-lrs/lsag"
@@ -22,18 +25,21 @@ import (
 // threshold is the stack's t (compose.yml).
 const threshold = 3
 
-// TestRounds runs two rounds through the stack with the realm's twelve
-// Participants: one reaches t = 3 signers and is published, the other has two
-// and is discarded. While each round is open it tries the attacks of the
-// spec's security requirements against the live services.
+// TestRounds runs three rounds through the stack: one reaches t = 3 signers and
+// is published, one has two and is discarded, and one is without an employee who
+// was removed before it. While each round is open it tries the attacks of the
+// security requirements against the live services.
 func TestRounds(t *testing.T) {
 	all := enrolled(t)
 	eve := newEvaluator(t)
-	published := t.Run("publish", func(t *testing.T) { testPublish(t, eve, all) })
-	if !published {
-		return
+	for _, round := range []struct {
+		name string
+		run  func(*testing.T, *evaluator, []*member)
+	}{{"publish", testPublish}, {"discard", testDiscard}, {"removed employee", testRemoved}} {
+		if !t.Run(round.name, func(t *testing.T) { round.run(t, eve, all) }) {
+			return
+		}
 	}
-	t.Run("discard", func(t *testing.T) { testDiscard(t, eve, all) })
 }
 
 // firstRound is the published round and what member 0 sent in it, which the
@@ -56,13 +62,28 @@ func testPublish(t *testing.T, eve *evaluator, all []*member) {
 		protocol.CreateRoundRequest{OpensAt: now, ClosesAt: now.Add(roundSpan), EvaluatorKey: keyfile.Encode(dk)}, nil)
 	wantError(t, status, raw, http.StatusUnprocessableEntity, protocol.CodeInvalidKey)
 
-	info := eve.createRound(t)
+	// Nothing is taken before tally-worker opens the round.
+	created := eve.createRound(t)
+	guess := created
+	for _, m := range all {
+		guess.Ring = append(guess.Ring, m.pk)
+	}
+	status, raw = call(t, http.MethodPost, feedbackURL(created), "", all[0].item(t, guess, "Too early."), nil)
+	wantError(t, status, raw, http.StatusConflict, protocol.CodeRoundNotOpen)
+
+	info := openRound(t, created, all[0].token)
 	enrolledCount, err := strconv.Atoi(mustSQL(t, "SELECT count(*) FROM enrollment.public_keys"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(info.Ring) != enrolledCount || len(info.Ring) < participants {
 		t.Fatalf("the ring has %d members, want all %d enrolled", len(info.Ring), enrolledCount)
+	}
+	// Nobody joins or leaves the company during a round (A1).
+	for _, args := range [][]string{{"add", "participant", "e2e-participant-late"}, {"remove", all[0].user}} {
+		if _, err := stack.Employees(args...); err == nil || !strings.Contains(err.Error(), "a round is open") {
+			t.Errorf("employees %s during a round: %v", args[0], err)
+		}
 	}
 	items := []struct {
 		m   *member
@@ -77,11 +98,6 @@ func testPublish(t *testing.T, eve *evaluator, all []*member) {
 	for i, it := range items {
 		reqs[i] = it.m.item(t, info, it.msg)
 	}
-
-	// Nothing is taken before tally-worker opens the round.
-	status, raw = call(t, http.MethodPost, feedbackURL(info), "", reqs[0], nil)
-	wantError(t, status, raw, http.StatusConflict, protocol.CodeRoundNotOpen)
-	openRound(t, info, all[0].token)
 
 	// SR1: every item is sent with no token, cookie or account.
 	sent := map[string]string{} // message by receipt
@@ -141,18 +157,7 @@ func attackOpenRound(t *testing.T, info protocol.RoundInfo, all []*member, reqs 
 	if err != nil {
 		t.Fatal(err)
 	}
-	replaced := info.Ring[0]
-	swapped := make([][]byte, 0, len(info.Ring))
-	for _, k := range info.Ring {
-		if !bytes.Equal(k, replaced) {
-			swapped = append(swapped, k)
-		}
-	}
-	ring, err := lrs.NewRing(append(swapped, pk), lsag.PublicKeySize)
-	if err != nil {
-		t.Fatal(err)
-	}
-	submit(t, info, signWith(t, info, sealed(t, info, "Not a member."), ring, pk, sk))
+	submit(t, info, outsiderItem(t, info, pk, sk))
 
 	// SR2, SR3: one flipped bit in σ or in the ciphertext.
 	flipped := func() protocol.SubmitRequest {
@@ -211,8 +216,7 @@ func checkStaging(t *testing.T, info protocol.RoundInfo, reqs []protocol.SubmitR
 // testDiscard runs the round that is discarded: two members send three
 // items, below t = 3 signers. A forged item of a third does not count.
 func testDiscard(t *testing.T, eve *evaluator, all []*member) {
-	info := eve.createRound(t)
-	openRound(t, info, all[0].token)
+	info := openRound(t, eve.createRound(t), all[0].token)
 	first := all[0].item(t, info, "First thought.")
 	submit(t, info, first)
 	submit(t, info, all[0].item(t, info, "Second thought."))
@@ -238,13 +242,50 @@ func testDiscard(t *testing.T, eve *evaluator, all []*member) {
 	}
 }
 
-// openRound restarts tally-worker, which opens the due round at once, and
-// waits until round-service shows it open to a Participant.
-func openRound(t *testing.T, info protocol.RoundInfo, token string) {
+// testRemoved removes an employee who keeps a copy of their key and a token
+// that is still valid. They can neither sign in nor enroll again, the next ring
+// is without them, and an item that they sign is dropped at the close (SR2).
+func testRemoved(t *testing.T, eve *evaluator, all []*member) {
+	gone := all[len(all)-1]
+	members = all[:len(all)-1]
+	token := login(t, accounts.ParticipantApp, gone.user).Access
+	if _, err := stack.Employees("remove", gone.user); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := accounts.Login(t.Context(), stack.client, accounts.ParticipantApp, gone.user, password, ""); err == nil {
+		t.Error("a removed employee signed in")
+	}
+	status, raw := call(t, http.MethodPost, participantSite+enrollPath, token, nil, nil)
+	wantError(t, status, raw, http.StatusForbidden, protocol.CodeForbidden)
+
+	info := openRound(t, eve.createRound(t), all[0].token)
+	if slices.ContainsFunc(info.Ring, func(pk []byte) bool { return bytes.Equal(pk, gone.pk) }) {
+		t.Error("the ring has the key of a removed employee")
+	}
+	submit(t, info, outsiderItem(t, info, gone.pk, gone.sk))
+	for _, m := range all[:threshold] {
+		submit(t, info, m.item(t, info, "Still here."))
+	}
+	wantCount(t, info, "open", threshold+1)
+	result := closeRound(t, info, eve, "published")
+	for _, it := range result.Items {
+		if msg, _ := eve.open(t, result.Round, it); msg != "Still here." {
+			t.Errorf("the result shows %q", msg)
+		}
+	}
+	if len(result.Items) != threshold {
+		t.Errorf("%d items were published, want %d", len(result.Items), threshold)
+	}
+}
+
+// openRound restarts tally-worker, which opens the due round at once, waits
+// until round-service shows it open to a Participant, and returns it with its
+// ring.
+func openRound(t *testing.T, info protocol.RoundInfo, token string) protocol.RoundInfo {
 	t.Helper()
 	restartTally(t)
+	var open protocol.RoundInfo
 	eventually(t, "the round opens", func() error {
-		var open protocol.RoundInfo
 		status, raw := call(t, http.MethodGet, participantSite+openPath, token, nil, &open)
 		if status != http.StatusOK {
 			return fmt.Errorf("%d %s", status, raw)
@@ -254,6 +295,7 @@ func openRound(t *testing.T, info protocol.RoundInfo, token string) {
 		}
 		return nil
 	})
+	return open
 }
 
 // closeRound ends the round now instead of a day from now: as the postgres

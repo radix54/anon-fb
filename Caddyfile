@@ -1,6 +1,6 @@
 # Edge proxy. TLS 1.3 only, and only the hybrid post-quantum key exchange
-# X25519MLKEM768 (D20). No HTTP/3: its 0-RTT data can be replayed (SR8), and
-# TLS over TCP has none here. No `log` directive: Caddy writes no access log, so no
+# X25519MLKEM768. No HTTP/3: its 0-RTT data can be replayed (SR8), and TLS over
+# TCP has none here. No `log` directive: Caddy writes no access log, so no
 # request to /api/submit is ever recorded with an IP or a time.
 
 {

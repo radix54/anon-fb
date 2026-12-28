@@ -6,27 +6,26 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/radix54/anon-fb/integration/accounts"
 )
 
 // The four sites Caddy serves.
 const (
-	participantSite = "https://participant.localhost"
-	evaluatorSite   = "https://evaluator.localhost"
+	participantSite = accounts.ParticipantSite
+	evaluatorSite   = accounts.EvaluatorSite
 	viewerSite      = "https://viewer.localhost"
-	authSite        = "https://auth.localhost"
+	authSite        = accounts.AuthSite
 )
 
 // userAgent marks every request the tests send, so the log check can look
@@ -35,110 +34,74 @@ const userAgent = "anon-fb-e2e-sentinel"
 
 // stack is what every test shares.
 var stack struct {
-	root   string         // the main repository, where compose.yml is
-	roots  *x509.CertPool // Caddy's local root certificate
-	client *http.Client   // trusts roots, follows no redirect
-	start  time.Time      // when the run began, for the log check
+	*accounts.Stack
+	client *http.Client // trusts Caddy's root, follows no redirect
+	start  time.Time    // when the run began, for the log check
 }
 
-// TestMain checks that the stack is up and idle, runs the tests, then checks
-// what the containers logged meanwhile.
+// TestMain checks that the stack is up and idle, adds the people, runs the
+// tests and removes the people again. Then it checks what the containers logged
+// meanwhile.
 func TestMain(m *testing.M) {
 	if err := setup(); err != nil {
 		fmt.Fprintln(os.Stderr, "e2e:", err)
 		os.Exit(1)
 	}
 	code := m.Run()
-	if err := checkLogs(); err != nil {
-		fmt.Fprintln(os.Stderr, "e2e: logs:", err)
+	if err := errors.Join(removePeople(), checkLogs()); err != nil {
+		fmt.Fprintln(os.Stderr, "e2e:", err)
 		code = 1
 	}
 	os.Exit(code)
 }
 
-// setup reads Caddy's root certificate out of its container and refuses to
-// start while a round is scheduled or open: the tests create their own.
+// setup connects to the stack and adds the people. It refuses to start while a
+// round is scheduled or open: the tests create their own.
 func setup() error {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		return err
 	}
-	stack.root = root
 	stack.start = time.Now()
-	pem, err := compose("exec", "-T", "caddy", "cat", "/data/caddy/pki/authorities/local/root.crt")
-	if err != nil {
-		return fmt.Errorf("is the stack up (docker compose up -d --build)? %w", err)
-	}
-	stack.roots = x509.NewCertPool()
-	if !stack.roots.AppendCertsFromPEM(pem) {
-		return errors.New("caddy's root certificate does not parse")
+	if stack.Stack, err = accounts.Open(root); err != nil {
+		return err
 	}
 	stack.client = newClient(nil)
-	busy, err := psql("SELECT count(*) FROM rounds.rounds WHERE state IN ('scheduled', 'open', 'closing')")
+	busy, err := psql("SELECT count(*) FROM rounds.rounds WHERE state IN ('scheduled', 'open')")
 	if err != nil {
 		return err
 	}
 	if busy != "0" {
-		return fmt.Errorf("%s rounds are scheduled or open; the tests need none (docker compose down -v, then up)", busy)
+		return fmt.Errorf("%s rounds are scheduled or open; the tests need none", busy)
 	}
-	return nil
+	return addPeople()
 }
 
-// newClient returns a client that trusts Caddy's root certificate, sends
-// every name to 127.0.0.1 (the tests only reach *.localhost) and follows no
-// redirect. conf, if not nil, replaces the default TLS settings.
+// newClient returns the client of accounts.Stack, which also sends the tests'
+// User-Agent.
 func newClient(conf *tls.Config) *http.Client {
-	if conf == nil {
-		conf = &tls.Config{}
-	}
-	conf.RootCAs = stack.roots
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	return &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig:   conf,
-			ForceAttemptHTTP2: true,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				_, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, err
-				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
-			},
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	c := stack.NewClient(conf)
+	c.Transport = marked{c.Transport}
+	return c
+}
+
+// marked adds the tests' User-Agent to every request.
+type marked struct{ http.RoundTripper }
+
+// RoundTrip implements http.RoundTripper.
+func (m marked) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("User-Agent", userAgent)
+	return m.RoundTripper.RoundTrip(req)
 }
 
 // compose runs docker compose in the main repository and returns its output.
-func compose(args ...string) ([]byte, error) {
-	return composeIn(nil, args...)
-}
-
-// composeIn runs docker compose with stdin and returns its output.
-func composeIn(stdin io.Reader, args ...string) ([]byte, error) {
-	return run(stdin, append([]string{"compose"}, args...)...)
-}
+func compose(args ...string) ([]byte, error) { return stack.Compose(nil, args...) }
 
 // docker runs a docker command and returns its output.
 func docker(args ...string) (string, error) {
-	out, err := run(nil, args...)
+	out, err := stack.Docker(nil, args...)
 	return string(out), err
-}
-
-// run runs docker in the main repository with stdin and returns its output;
-// the error carries what it wrote to stderr.
-func run(stdin io.Reader, args ...string) ([]byte, error) {
-	cmd := exec.Command("docker", args...) //nolint:gosec // fixed program, arguments from the tests
-	cmd.Dir = stack.root
-	cmd.Stdin = stdin
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("docker %s: %w: %s", strings.Join(args, " "), err, stderr.String())
-	}
-	return out, nil
 }
 
 // psql runs one SQL statement as the postgres superuser inside its container
@@ -149,7 +112,7 @@ func psql(sql string, vars ...string) (string, error) {
 	for _, v := range vars {
 		args = append(args, "-v", v)
 	}
-	out, err := composeIn(strings.NewReader(sql+";\n"), args...)
+	out, err := stack.Compose(strings.NewReader(sql+";\n"), args...)
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -214,14 +177,13 @@ func call(t *testing.T, method, url, token string, in, out any) (int, []byte) {
 	return resp.StatusCode, raw
 }
 
-// send makes one request with the test User-Agent. A body is sent as JSON.
+// send makes one request. A body is sent as JSON.
 func send(t *testing.T, c *http.Client, method, url, token string, body io.Reader) *http.Response {
 	t.Helper()
 	req, err := http.NewRequestWithContext(context.Background(), method, url, body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("User-Agent", userAgent)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -261,9 +223,9 @@ func eventually(t *testing.T, what string, check func() error) {
 
 // checkLogs reads what the services and Caddy logged since the run began.
 // submission-service may log only its start line; no container may log the
-// test's User-Agent, a user name, a client address or a failure, and Caddy may log
-// neither the time of a request nor a successful submission (SR9). Docker's own log timestamps are a
-// residual risk, outside the containers.
+// test's User-Agent, a user name, a client address or a failure, and Caddy may
+// log neither the time of a request nor a successful submission (SR9). Docker's
+// own log timestamps are a residual risk, outside the containers.
 func checkLogs() error {
 	since := stack.start.UTC().Format(time.RFC3339)
 	out, err := compose("logs", "--no-color", "--no-log-prefix", "--since", since, "submission")
@@ -282,7 +244,7 @@ func checkLogs() error {
 			return err
 		}
 		for line := range strings.Lines(string(out)) {
-			for _, bad := range []string{userAgent, "participant0", "participant1", "evaluator01", "remote_ip", "client_ip", "127.0.0.1"} {
+			for _, bad := range []string{userAgent, "e2e-participant", "e2e-evaluator", "remote_ip", "client_ip", "127.0.0.1"} {
 				if strings.Contains(line, bad) {
 					problems = append(problems, fmt.Sprintf("%s logged %q: %s", svc, bad, line))
 				}
