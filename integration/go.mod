@@ -6,7 +6,7 @@ require (
 	github.com/chromedp/cdproto v0.161.4
 	github.com/chromedp/chromedp v0.24.8
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/radix54/anon-fb-protocol v0.0.0-20261227230203-dbb7419057c3
+	github.com/radix54/anon-fb-protocol v0.0.0-20261228093037-9eeccad236ab
 	github.com/radix54/crypto-envelope v0.0.0-20261220164116-031eefcc0801
 	github.com/radix54/crypto-lrs v0.0.0-20261220171228-b881ce8904df
 )
